@@ -6,5 +6,7 @@ dist/
 wheels/
 *.egg-info
 
-# Virtual environments
-.venv
+# IDE and Environment
+.venv/
+.vscode/
+.github/
