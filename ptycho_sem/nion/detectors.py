@@ -1,0 +1,265 @@
+import logging
+import numpy as np
+import typing
+import threading
+import copy
+
+from nion.instrumentation import camera_base
+from nion.data import DataAndMetadata
+from nion.utils import Geometry
+
+from ..core.controller import SEMController
+from ..core.scan import ScanConfig
+from ..core.stream import BFPreviewStreamProcessor
+
+logger = logging.getLogger(__name__)
+
+class SEMDetectorDevice(camera_base.CameraDevice3):
+    """
+    NionSwift adapter for Analog SEM detectors (InLens/SE2).
+    Implements CameraDevice3 protocol for Live/Snap/Record.
+    """
+    def __init__(self, camera_id: str, name: str, controller: SEMController):
+        self.camera_id = camera_id
+        self.camera_name = name
+        self.name = name
+        self.camera_type = "ronchigram"
+        self.controller = controller
+        
+        # Internal State
+        self.__sensor_dimensions = Geometry.IntSize(height=768, width=1024)
+        self.__readout_area = Geometry.IntRect.from_tlhw(0, 0, 768, 1024)
+        self.__binning = 1
+        self.__exposure_ms = 100.0
+        self.__frame_number = 0
+        self.__is_playing = False
+        
+        # Frame Buffer
+        self._latest_frame: typing.Optional[np.ndarray] = None
+        self.__frame_lock = threading.Lock()
+
+    @property
+    def configuration_properties(self) -> typing.Mapping[str, typing.Any]:
+        return {}
+
+    @property
+    def calibration_controls(self) -> typing.Mapping[str, typing.Union[str, int, float]]:
+        return {}
+
+    @property
+    def exposure_precision(self) -> int:
+        return -6
+
+    def get_camera_calibrator(self, instrument_controller: typing.Any) -> camera_base.CameraCalibrator:
+        return camera_base.CalibrationControlsCalibrator(instrument_controller, self)
+
+    def close(self) -> None:
+        if self.__is_playing:
+            self.stop_live()
+
+    @property
+    def sensor_dimensions(self) -> Geometry.IntSize: return self.__sensor_dimensions
+    @property
+    def readout_area(self) -> Geometry.IntRect: return self.__readout_area
+    @readout_area.setter
+    def readout_area(self, value: Geometry.IntRect) -> None: self.__readout_area = value
+
+    @property
+    def binning_values(self) -> typing.List[int]: return [1, 2, 4, 8]
+
+    def get_expected_dimensions(self, binning: int) -> typing.Tuple[int, int]:
+        return (self.__readout_area.height // binning, self.__readout_area.width // binning)
+
+    def get_expected_dimensions_for_frame_parameters(self, frame_parameters: camera_base.CameraFrameParameters) -> typing.Tuple[int, int]:
+        return self.get_expected_dimensions(frame_parameters.binning)
+
+    def set_frame_parameters(self, frame_parameters: camera_base.CameraFrameParameters) -> None:
+        self.__exposure_ms = frame_parameters.exposure_ms
+        self.__binning = frame_parameters.binning
+
+    def get_current_dwell_time(self) -> float:
+        dims = self.get_expected_dimensions(self.__binning)
+        return (self.__exposure_ms / 1000.0) / max(dims[0] * dims[1], 1)
+
+    # --- Live Preview ---
+    def start_live(self) -> None:
+        if not self.__is_playing:
+            dims = self.get_expected_dimensions(self.__binning)
+            dwell = self.get_current_dwell_time()
+            config = ScanConfig(ny=dims[0], nx=dims[1], dwell_time=dwell)
+            
+            def frame_callback(data_map):
+                with self.__frame_lock:
+                    # Select channel based on ID
+                    self._latest_frame = data_map.get("inlens") if "inlens" in self.camera_id else data_map.get("se2")
+            
+            if hasattr(self.controller, "start_preview"):
+                self.controller.start_preview(config, frame_callback)
+                self.__is_playing = True
+
+    def stop_live(self) -> None:
+        if self.__is_playing:
+            if hasattr(self.controller, "stop_preview"):
+                self.controller.stop_preview()
+            self.__is_playing = False
+
+    def acquire_image(self) -> typing.Dict[str, typing.Any]:
+        """Polled by NionSwift during live mode."""
+        with self.__frame_lock:
+            if self._latest_frame is not None:
+                data = copy.deepcopy(self._latest_frame)
+            else:
+                dims = self.get_expected_dimensions(self.__binning)
+                data = np.zeros(dims, dtype=np.float32)
+        self.__frame_number += 1
+        return {"data": data, "properties": {"frame_number": self.__frame_number, "exposure_ms": self.__exposure_ms}}
+
+    # --- High Quality Acquisition (Snap/Record) ---
+    def acquire_single_begin(self, frame_parameters: camera_base.CameraFrameParameters, **kwargs: typing.Any) -> camera_base.PartialData:
+        was_playing = self.__is_playing
+        if was_playing: self.stop_live()
+
+        try:
+            dims = self.get_expected_dimensions(frame_parameters.binning)
+            dwell = (frame_parameters.exposure_ms / 1000.0) / max(dims[0] * dims[1], 1)
+            config = ScanConfig(ny=dims[0], nx=dims[1], dwell_time=dwell)
+            
+            # Using compatibility alias or direct call
+            if hasattr(self.controller, "open_scan"):
+                data = self.controller.open_scan(config)
+                xdata = DataAndMetadata.DataAndMetadata(data.astype(np.float32))
+                return camera_base.PartialData(xdata, is_complete=True, is_canceled=False)
+            else:
+                return camera_base.PartialData(DataAndMetadata.DataAndMetadata(np.zeros(dims, dtype=np.float32)), is_complete=True)
+        finally:
+            if was_playing: self.start_live()
+
+    def acquire_sequence_begin(self, camera_frame_parameters: camera_base.CameraFrameParameters, count: int, **kwargs: typing.Any) -> camera_base.PartialData:
+        return self.acquire_single_begin(camera_frame_parameters)
+
+class BFPreviewDetectorDevice(camera_base.CameraDevice3):
+    """
+    NionSwift adapter for BF/Masked preview via TPX3 digital streaming.
+    Similar to SEMDetectorDevice but uses acquire_streaming.
+    """
+    # (Implementation details for streaming follow similar pattern)
+    def __init__(self, camera_id: str, name: str, controller: SEMController):
+        self.camera_id = camera_id
+        self.camera_name = name
+        self.name = name
+        self.camera_type = "ronchigram"
+        self.controller = controller
+        self.__sensor_dimensions = Geometry.IntSize(height=500, width=500)
+        self.__readout_area = Geometry.IntRect.from_tlhw(0, 0, 500, 500)
+        self.__binning = 1
+        self.__exposure_ms = 100.0
+        self.__frame_number = 0
+        self.stream_processor = None
+        self.__is_playing = False
+        self.__live_stop = threading.Event()
+        self.__acq_thread: typing.Optional[threading.Thread] = None
+        self.__worker_thread: typing.Optional[threading.Thread] = None
+
+    @property
+    def configuration_properties(self) -> typing.Mapping[str, typing.Any]:
+        return {}
+
+    @property
+    def calibration_controls(self) -> typing.Mapping[str, typing.Union[str, int, float]]:
+        return {}
+
+    @property
+    def exposure_precision(self) -> int:
+        return -6
+
+    @property
+    def binning_values(self) -> typing.List[int]:
+        return [1, 2, 4, 8]
+
+    def get_camera_calibrator(self, instrument_controller: typing.Any) -> camera_base.CameraCalibrator:
+        return camera_base.CalibrationControlsCalibrator(instrument_controller, self)
+
+    @property
+    def sensor_dimensions(self) -> Geometry.IntSize: return self.__sensor_dimensions
+    @property
+    def readout_area(self) -> Geometry.IntRect: return self.__readout_area
+    @readout_area.setter
+    def readout_area(self, value: Geometry.IntRect) -> None: self.__readout_area = value
+
+    def get_expected_dimensions(self, binning: int) -> typing.Tuple[int, int]:
+        return (self.__readout_area.height // binning, self.__readout_area.width // binning)
+
+    def get_expected_dimensions_for_frame_parameters(self, frame_parameters: camera_base.CameraFrameParameters) -> typing.Tuple[int, int]:
+        return self.get_expected_dimensions(frame_parameters.binning)
+
+    def set_frame_parameters(self, frame_parameters: camera_base.CameraFrameParameters) -> None:
+        self.__exposure_ms = frame_parameters.exposure_ms
+        self.__binning = frame_parameters.binning
+
+    def start_live(self) -> None:
+        if not self.__is_playing:
+            dims = self.get_expected_dimensions(self.__binning)
+            self.stream_processor = BFPreviewStreamProcessor(
+                int(dims[0]), int(dims[1]), flyback_nx=3, dwell_time=10e-6, flyback_dur=10e-6
+            )
+            self.__worker_thread = threading.Thread(target=self.stream_processor.run_worker, daemon=True)
+            self.__worker_thread.start()
+            
+            cfg = ScanConfig(ny=int(dims[0]), nx=int(dims[1]), dwell_time=10e-6)
+            hw_params = {
+                'ao_channels': "Dev1/ao0:1",
+                'co_chan': "Dev1/ctr0",
+                'co_term': "/Dev1/PFI12",
+                'ext_max_v_x': 10.0,
+                'ext_max_v_y': 7.5,
+                'def_pix_x': 1024,
+                'def_pix_y': 768,
+                'ext_vx_scale': 1.0,
+                'ext_vy_scale': 1.0,
+                'ext_vx_offset': 0.0,
+                'ext_vy_offset': 0.0,
+                'threshold': 3.5,
+                'detector_y': 256,
+                'detector_x': 256,
+                'mean_hits_per_pattern': 40,
+                'address_mode': "uniform",
+                'max_hits': 20_000_000,
+            }
+
+            self.__live_stop.clear()
+
+            def scan_loop() -> None:
+                while not self.__live_stop.is_set():
+                    if self.stream_processor:
+                        self.stream_processor.reset()
+                    try:
+                        self.controller.acquire_streaming(cfg, hw_params, self.stream_processor, keep_alive=False)
+                    except Exception:
+                        logger.exception("BF preview streaming scan failed.")
+                        self.__live_stop.wait(0.5)
+                        continue
+                    if self.stream_processor:
+                        self.stream_processor.hit_queue.join()
+                    self.__live_stop.wait(max(self.__exposure_ms / 1000.0, 0.01))
+
+            self.__acq_thread = threading.Thread(target=scan_loop, daemon=True)
+            self.__acq_thread.start()
+            self.__is_playing = True
+
+    def stop_live(self) -> None:
+        if self.__is_playing:
+            self.__live_stop.set()
+            if hasattr(self.controller, "detector"):
+                self.controller.detector.stop()
+            if self.__acq_thread and self.__acq_thread.is_alive():
+                self.__acq_thread.join(timeout=1.0)
+            if self.stream_processor:
+                self.stream_processor.stop()
+            if self.__worker_thread and self.__worker_thread.is_alive():
+                self.__worker_thread.join(timeout=1.0)
+            self.__is_playing = False
+
+    def acquire_image(self) -> typing.Dict[str, typing.Any]:
+        img = self.stream_processor.get_preview() if self.stream_processor else np.zeros(self.get_expected_dimensions(self.__binning), dtype=np.float32)
+        self.__frame_number += 1
+        return {"data": img, "properties": {"frame_number": self.__frame_number, "exposure_ms": self.__exposure_ms}}
