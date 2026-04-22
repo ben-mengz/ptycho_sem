@@ -1,11 +1,16 @@
 import logging
 import time
+import os
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
+_advssdk_logger = logging.getLogger("advssdk")
 
 try:
     from advssdk import advs
     _ADVS_AVAILABLE = True
+    # Suppress noisy per-command INFO traces from the SDK while keeping warnings/errors.
+    _advssdk_logger.setLevel(logging.WARNING)
 except ImportError:
     # Mock for testing
     class MockDevice:
@@ -54,6 +59,22 @@ class TPX3Driver:
         self.board_ids = []
         self.acq_ch = None
 
+    def _resolve_config_xml_path(self, config_xml_path: str | None) -> Path | None:
+        candidates = []
+        if config_xml_path:
+            candidates.append(Path(config_xml_path))
+        env_xml_path = os.getenv("TPX3_XML_PATH")
+        if env_xml_path:
+            candidates.append(Path(env_xml_path))
+        candidates.extend([
+            Path(r"C:\Main\Software\Python\_Projects\2024_Timepix\E10-W0128.xml"),
+            Path(r"C:\Main\Software\Python\_Projects\2026_MCP-SEM_Meng\260319_test\E10-W0128.xml"),
+        ])
+        for candidate in candidates:
+            if candidate.exists():
+                return candidate
+        return None
+
     def initialize(self, config_xml_path: str = None, threshold_val: float = 3.5):
         """Initializes the Timepix3 hardware."""
         if self.device:
@@ -67,14 +88,22 @@ class TPX3Driver:
                 self.device.board.powerOn(bid)
             
             self.device.chip.refresh()
-            
-            if config_xml_path:
-                with open(config_xml_path, "rb") as f:
+
+            config_xml = self._resolve_config_xml_path(config_xml_path)
+            if config_xml:
+                with open(config_xml, "rb") as f:
                     xml_string = f.read().decode("utf-8")
                 self.device.config.load("xml", xml_string)
+                logger.info(f"Loaded TPX3 config XML: {config_xml}")
+            else:
+                logger.warning("No TPX3 config XML found; proceeding without loading detector XML.")
+
+            # Legacy hardware path configured this bias before thresholding.
+            self.device.bias.setBias('0', 50)
             
             thresholds = self.device.chip.getThresholdIds()
             self.device.chip.setThreshold(thresholds[0], threshold_val)
+            self.device.chip.getThreshold('0')
             self.device.chip.selectMode('0:tpx3-dd-toa-tot')
             self.device.trigger.selectMode('hardware-start-shutter-duration')
             
@@ -99,13 +128,25 @@ class TPX3Driver:
             logger.error(f"Failed to start TPX3 acquisition: {e}")
             return False
 
+    def end_acquisition(self):
+        """End the current acquisition while keeping the detector handle open."""
+        if not self.device or self.acq_ch is None:
+            return
+        try:
+            self.device.acq.abort(self.acq_ch)
+        except Exception:
+            pass
+        try:
+            self.device.acq.end(self.acq_ch)
+        except Exception:
+            pass
+
     def stop_acquisition(self):
         """Stops the detector and cleans up boards."""
         if not self.device: return
         
         try:
-            # Note: acq.abort/end might be handled by cleanup 
-            # if we want to reuse handles.
+            self.end_acquisition()
             for bid in reversed(self.board_ids):
                 self.device.board.powerOff(bid)
             self.device.close()

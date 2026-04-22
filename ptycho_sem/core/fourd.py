@@ -102,6 +102,7 @@ def acquire_4d_stem_from_detector(
     kx: int = 256,
     threshold: float = 3.5,
     defocus: float = 0.0,
+    xml_path: str | None = None,
 ) -> np.ndarray:
     """Acquire TPX3-style hits through a detector and reconstruct them into a 4D-STEM cube."""
     if not getattr(controller.detector, "produces_tpx3_hits", False):
@@ -125,6 +126,8 @@ def acquire_4d_stem_from_detector(
         "kx": kx,
         "defocus": defocus,
     }
+    if xml_path:
+        det_config["xml_path"] = xml_path
     if not controller.detector.prepare(det_config):
         raise RuntimeError("TPX3 detector prepare failed.")
 

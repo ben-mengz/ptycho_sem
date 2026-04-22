@@ -51,10 +51,20 @@ class AnalogDetector(BaseDetector):
         self.num_samples = config['num_samples']
         self.nx = config['nx']
         self.ny = config['ny']
+        dwell_time = float(config.get('dwell_time', 20e-6))
+        flyback_duration = float(config.get('flyback_duration', 10e-6))
+        flyback_nx = int(config.get('flyback_nx', 0))
+        if flyback_nx > 0:
+            ai_rate = 1.0 / min(flyback_duration / flyback_nx, dwell_time)
+        else:
+            ai_rate = 1.0 / dwell_time
         self.ai_task = self.daq.create_ai_task(
             channels=config.get('ai_channels', "Dev1/ai0:1"),
             num_samples=self.num_samples,
-            clock_src=config['clock_src']
+            clock_src=config['clock_src'],
+            rate=ai_rate,
+            ref_clk_src=config.get('ref_clk_src'),
+            ref_clk_rate=config.get('ref_clk_rate'),
         )
         return self.ai_task
 

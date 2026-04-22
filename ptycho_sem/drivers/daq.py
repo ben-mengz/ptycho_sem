@@ -20,7 +20,28 @@ class DAQDriver:
         self.device_name = device_name
         self._tasks = {}
 
-    def create_ao_task(self, channels: str, rate: float, voltages: np.ndarray, clock_src: str = None):
+    def _replace_task(self, name: str, task):
+        old_task = self._tasks.pop(name, None)
+        if old_task is not None:
+            try:
+                old_task.stop()
+            except Exception:
+                pass
+            try:
+                old_task.close()
+            except Exception:
+                pass
+        self._tasks[name] = task
+
+    def create_ao_task(
+        self,
+        channels: str,
+        rate: float,
+        voltages: np.ndarray,
+        clock_src: str = None,
+        ref_clk_src: str | None = None,
+        ref_clk_rate: float | None = None,
+    ):
         """Creates a finite Analog Output task for beam deflection."""
         if not _NIDAQMX_AVAILABLE: return None
         
@@ -37,11 +58,23 @@ class DAQDriver:
             sample_mode=AcquisitionType.FINITE,
             samps_per_chan=voltages.shape[1]
         )
+        if ref_clk_src:
+            task.timing.ref_clk_src = ref_clk_src
+        if ref_clk_rate:
+            task.timing.ref_clk_rate = ref_clk_rate
         task.write(voltages)
-        self._tasks['ao'] = task
+        self._replace_task('ao', task)
         return task
 
-    def create_co_task(self, channel: str, pulse_times: list, terminal: str):
+    def create_co_task(
+        self,
+        channel: str,
+        pulse_times: list,
+        terminal: str,
+        ref_clk_src: str | None = None,
+        ref_clk_rate: float | None = None,
+        output_buf_size: int | None = None,
+    ):
         """Creates a Counter Output task for pixel clock generation."""
         if not _NIDAQMX_AVAILABLE: return None
         
@@ -57,12 +90,26 @@ class DAQDriver:
             sample_mode=AcquisitionType.FINITE, 
             samps_per_chan=len(co_time_data)
         )
+        if ref_clk_src:
+            task.timing.ref_clk_src = ref_clk_src
+        if ref_clk_rate:
+            task.timing.ref_clk_rate = ref_clk_rate
         co_ch.co_pulse_term = terminal
+        if output_buf_size:
+            task.out_stream.output_buf_size = int(output_buf_size)
         task.write(co_time_data)
-        self._tasks['co'] = task
+        self._replace_task('co', task)
         return task
 
-    def create_ai_task(self, channels: str, num_samples: int, clock_src: str):
+    def create_ai_task(
+        self,
+        channels: str,
+        num_samples: int,
+        clock_src: str,
+        rate: float = 1_000_000.0,
+        ref_clk_src: str | None = None,
+        ref_clk_rate: float | None = None,
+    ):
         """Creates a finite Analog Input task for detector acquisition."""
         if not _NIDAQMX_AVAILABLE: return None
         
@@ -73,19 +120,22 @@ class DAQDriver:
             max_val=2.5
         )
         task.timing.cfg_samp_clk_timing(
-            rate=1000000.0, # Rate will be dictated by trigger
+            rate=rate,
             source=clock_src,
             active_edge=Edge.FALLING,
             sample_mode=AcquisitionType.FINITE,
             samps_per_chan=num_samples
         )
-        self._tasks['ai'] = task
+        if ref_clk_src:
+            task.timing.ref_clk_src = ref_clk_src
+        if ref_clk_rate:
+            task.timing.ref_clk_rate = ref_clk_rate
+        self._replace_task('ai', task)
         return task
 
     def start_all(self):
-        """Starts all initialized tasks. Orders is important (AI -> AO -> CO)."""
+        """Starts active scan tasks in legacy scan order (AO -> CO)."""
         logger.info("Starting NI-DAQ tasks...")
-        if 'ai' in self._tasks: self._tasks['ai'].start()
         if 'ao' in self._tasks: self._tasks['ao'].start()
         if 'co' in self._tasks: self._tasks['co'].start()
 
@@ -100,7 +150,7 @@ class DAQDriver:
             except Exception: pass
 
     def close_all(self):
-        for name, task in self._tasks.items():
+        for name, task in list(self._tasks.items()):
             try:
                 task.close()
             except Exception: pass

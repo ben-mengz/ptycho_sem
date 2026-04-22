@@ -25,10 +25,11 @@ class SEMCameraSettings(camera_base.CameraSettings):
         self.modes = ["Run", "Tune", "Snap"]
 
         # configure profiles (Run, Tune, Snap)
+        default_dwell_time = 20e-6
         self.__settings = [
-            camera_base.CameraFrameParameters({"exposure_ms": base_exposure_ms, "binning": 1}),
-            camera_base.CameraFrameParameters({"exposure_ms": base_exposure_ms * 2, "binning": 1}),
-            camera_base.CameraFrameParameters({"exposure_ms": base_exposure_ms * 10, "binning": 1}),
+            camera_base.CameraFrameParameters({"exposure_ms": base_exposure_ms, "binning": 1, "dwell_time": default_dwell_time}),
+            camera_base.CameraFrameParameters({"exposure_ms": base_exposure_ms * 2, "binning": 1, "dwell_time": default_dwell_time}),
+            camera_base.CameraFrameParameters({"exposure_ms": base_exposure_ms * 10, "binning": 1, "dwell_time": default_dwell_time}),
         ]
 
         self.__current_settings_index = 0

@@ -1,7 +1,9 @@
 import logging
+import os
 import threading
 import time
 from typing import Optional, Union
+import numpy as np
 
 from .scan import ScanConfig, ScanModel
 from .detector import BaseDetector, AnalogDetector, TPX3Detector, SimulatedTPX3Detector, DetectorResult
@@ -23,13 +25,33 @@ class SEMController:
         self.is_simulator = detector is None
         self.detector = detector or SimulatedTPX3Detector()
         self.is_running = False
+        self.is_acquiring = False
         self.instrument_id = "ptycho_sem_controller"
         self._preview_thread = None
         self._preview_stop = threading.Event()
         self._stream_processor = None
         self._last_scan_config = ScanConfig()
         self.device = None
+        self.boardIds = []
+        self.acq_ch = None
+        self.dataFunc = None
+        self.save_raw_data = True
+        self.bf_preview_processor = None
+        self.acquisition_metadata = {}
+        self._raw_epix_hits = []
+        self._hits_dtype = np.dtype([("address", "<u4"), ("tot", "<u4"), ("toa", "<u8")])
         self.sem_api: Optional[ZeissSEMAPI] = None
+        defaults = self._default_hw_params()
+        self.hardware_params = {
+            'SEM_ext_Vy0_scale': defaults['ext_vy_scale'],
+            'SEM_ext_Vx0_scale': defaults['ext_vx_scale'],
+            'SEM_ext_Vy0_offset': defaults['ext_vy_offset'],
+            'SEM_ext_Vx0_offset': defaults['ext_vx_offset'],
+            'SEM_ext_maxVolt_x': defaults['ext_max_v_x'],
+            'SEM_ext_maxVolt_y': defaults['ext_max_v_y'],
+            'SEM_defaultNumPixel_x': defaults['def_pix_x'],
+            'SEM_defaultNumPixel_y': defaults['def_pix_y'],
+        }
         
         # Metadata storage for UI (Pixel size etc)
         self.scan_state = {
@@ -42,28 +64,196 @@ class SEMController:
             'ao_channels': "Dev1/ao0:1",
             'co_chan': "Dev1/ctr0",
             'co_term': "/Dev1/PFI12",
+            'ref_clk_src': "/Dev1/PFI0",
+            'ref_clk_rate': 20_000_000,
+            'co_output_buf_size': 1_000_000,
             'ext_max_v_x': 10.0,
             'ext_max_v_y': 7.5,
             'def_pix_x': 1024,
             'def_pix_y': 768,
-            'ext_vx_scale': 1.0,
-            'ext_vy_scale': 1.0,
-            'ext_vx_offset': 0.0,
-            'ext_vy_offset': 0.0,
+            'ext_vx_scale': 495.0 / 506.0,
+            'ext_vy_scale': 166.0 / 172.0,
+            'ext_vx_offset': 11.0,
+            'ext_vy_offset': 12.0,
         }
 
-    def setup_scan(self, **kwargs):
-        """Store scan configuration for legacy scripts and notebooks."""
-        self._last_scan_config = ScanConfig(**kwargs)
-        self.scan_state.update({
-            'scan_Ny': self._last_scan_config.ny,
-            'scan_Nx': self._last_scan_config.nx,
-            'scan_step_y': self._last_scan_config.step_y,
-            'scan_step_x': self._last_scan_config.step_x,
-            'scan_dwell_time': self._last_scan_config.dwell_time,
-            'scan_flyback_nx': self._last_scan_config.flyback_nx,
-        })
+    def _normalize_tpx3_hits(self, hits):
+        if hits is None:
+            return np.zeros(0, dtype=self._hits_dtype)
+        if isinstance(hits, (bytes, bytearray, memoryview)):
+            return np.frombuffer(hits, dtype=self._hits_dtype)
+        if isinstance(hits, np.ndarray):
+            arr = hits
+        else:
+            try:
+                arr = np.asarray(hits)
+            except Exception:
+                arr = None
+        if arr is not None and getattr(arr.dtype, "names", None):
+            names = {name.lower(): name for name in arr.dtype.names}
+            if "address" in names and "toa" in names:
+                normalized = np.zeros(arr.shape, dtype=self._hits_dtype)
+                normalized["address"] = arr[names["address"]]
+                if "tot" in names:
+                    normalized["tot"] = arr[names["tot"]]
+                normalized["toa"] = arr[names["toa"]]
+                return normalized
+        try:
+            hit_count = len(hits)
+        except Exception:
+            hit_count = 0
+        normalized = np.zeros(hit_count, dtype=self._hits_dtype)
+        for i, hit in enumerate(hits):
+            if isinstance(hit, dict):
+                normalized["address"][i] = hit.get("address", 0)
+                normalized["tot"][i] = hit.get("tot", 0)
+                normalized["toa"][i] = hit.get("toa", 0)
+            else:
+                normalized["address"][i] = getattr(hit, "address", 0)
+                normalized["tot"][i] = getattr(hit, "tot", 0)
+                normalized["toa"][i] = getattr(hit, "toa", 0)
+        return normalized
+
+    def _get_sem_param(self, name, default):
+        if self.sem_api and getattr(self.sem_api, "api", None):
+            try:
+                ret = self.sem_api.api.Get(name)
+                if ret[0] == 0:
+                    return ret[1]
+            except Exception:
+                pass
+        if self.sem_api:
+            return self.sem_api.get(name, default)
+        return default
+
+    def _set_sem_param(self, name, value):
+        if self.sem_api and getattr(self.sem_api, "api", None):
+            try:
+                self.sem_api.api.Set(name, value)
+                return
+            except Exception:
+                pass
+        if self.sem_api:
+            self.sem_api.set(name, value)
+
+    def _execute_sem_command(self, command):
+        if self.sem_api and getattr(self.sem_api, "api", None):
+            try:
+                self.sem_api.api.Execute(command)
+                return
+            except Exception:
+                pass
+        if self.sem_api:
+            self.sem_api.execute(command)
+
+    def _update_shutter_start(self, shutter_start):
+        self.scan_state['shutterStart'] = float(shutter_start)
+
+    def setup_scan(self, ny=100, nx=100, flyback_nx=3, flyback_strength=50, start_x=None, start_y=None, step_x=1, step_y=1, use_epix=False, **kwargs):
+        """Configure legacy scan geometry and voltage lists."""
+        self._last_scan_config = ScanConfig(
+            ny=ny,
+            nx=nx,
+            step_y=step_y,
+            step_x=step_x,
+            start_y=0 if start_y is None else start_y,
+            start_x=0 if start_x is None else start_x,
+            flyback_nx=flyback_nx,
+            flyback_strength=flyback_strength,
+            dwell_time=kwargs.get("dwell_time", self._last_scan_config.dwell_time),
+            flyback_duration=kwargs.get("flyback_dur", self._last_scan_config.flyback_duration),
+            pulse_width=kwargs.get("pulse_width", self._last_scan_config.pulse_width),
+        )
+
+        hp = self.hardware_params
+        scan_Nx_start_pos = 0 if start_x is None else start_x
+        scan_Ny_start_pos = 0 if start_y is None else start_y
+
+        total_scan_nx = nx + flyback_nx
+        total_scan_n = total_scan_nx * ny
+
+        flyback_x_arr = np.linspace(-1, 0, flyback_nx + 1)[0:-1] * flyback_strength
+        flyback_x_mat = np.tile(flyback_x_arr, (ny, 1))
+
+        scan_mx_arr = np.arange(0, nx) * step_x
+        scan_my_arr = np.arange(0, ny) * step_y
+        scan_mx_mat, scan_my_mat = np.meshgrid(scan_mx_arr, scan_my_arr)
+
+        x_pos = np.append(flyback_x_mat, scan_mx_mat, axis=1)
+        yy_first_col = scan_my_mat[:, [0]]
+        yy_flyback = np.tile(yy_first_col, (1, flyback_nx))
+        y_pos = np.hstack((yy_flyback, scan_my_mat))
+
+        x_vpp = (2 * hp['SEM_ext_maxVolt_x']) / hp['SEM_defaultNumPixel_x']
+        y_vpp = (2 * hp['SEM_ext_maxVolt_y']) / hp['SEM_defaultNumPixel_y']
+
+        yy_v = 0.8 * hp['SEM_ext_Vy0_scale'] * ((y_pos + scan_Ny_start_pos + hp['SEM_ext_Vy0_offset']) * y_vpp - hp['SEM_ext_maxVolt_y'])
+        xx_v = 0.8 * hp['SEM_ext_Vx0_scale'] * ((x_pos + scan_Nx_start_pos + hp['SEM_ext_Vx0_offset']) * x_vpp - hp['SEM_ext_maxVolt_x'])
+
+        scan_params = self.get_scanning_params(step_x=step_x, step_y=step_y)
+        px_x = scan_params['pixel_size_x'] if scan_params else 1e-9 * step_x
+        px_y = scan_params['pixel_size_y'] if scan_params else 1e-9 * step_y
+
+        state = {
+            'ny': ny,
+            'nx': nx,
+            'total_n': total_scan_n,
+            'flyback_nx': flyback_nx,
+            'pts_per_line': total_scan_nx,
+            'scan_pos_volt': np.vstack((yy_v.flatten(), xx_v.flatten())),
+            'scan_sem_pixel_size_x': px_x,
+            'scan_sem_pixel_size_y': px_y,
+            'scan_sem_Nx_start_pos': scan_Nx_start_pos,
+            'scan_Ny_start_pos': scan_Ny_start_pos,
+            'sem_nx': nx,
+            'sem_ny': ny,
+            'step_sem_x': step_x,
+            'step_sem_y': step_y,
+            'scan_Ny': ny,
+            'scan_Nx': nx,
+            'scan_step_y': step_y,
+            'scan_step_x': step_x,
+            'scan_flyback_nx': flyback_nx,
+        }
+        if use_epix:
+            state.update({
+                'scan_4d_pixel_size_x': px_x,
+                'scan_4d_pixel_size_y': px_y,
+                'scan_4d_Nx_start_pos': scan_Nx_start_pos,
+                'scan_4d_Ny_start_pos': scan_Ny_start_pos,
+                '4d_nx': nx,
+                '4d_ny': ny,
+                'step_4d_x': step_x,
+                'step_4d_y': step_y,
+            })
+        self.scan_state.update(state)
         return self.scan_state.copy()
+
+    def generate_pulses(self, dwell_time=20e-6, flyback_dur=1e-05, pulse_width=1e-07):
+        """Generate legacy pulse timing and acquisition duration."""
+        if not self.scan_state:
+            raise ValueError("Call setup_scan first.")
+
+        nx = self.scan_state['nx']
+        ny = self.scan_state['ny']
+        flyback_nx = self.scan_state['flyback_nx']
+
+        dwell_pulse = [pulse_width, dwell_time - pulse_width]
+        if flyback_nx == 0:
+            pulses = np.asarray(([dwell_pulse] * nx) * ny)
+        else:
+            flyback_pulse = [pulse_width, (flyback_dur / flyback_nx) - pulse_width]
+            pulses = np.asarray(([flyback_pulse] * flyback_nx + [dwell_pulse] * nx) * ny)
+
+        self.scan_state.update({
+            'list_pulses': pulses,
+            'dwell_time': dwell_time,
+            'scan_dwell_time': dwell_time,
+            'flyback_dur': flyback_dur,
+            'pulse_width': pulse_width,
+            'acq_dur': dwell_time * ny * nx + flyback_dur * ny,
+        })
+        return pulses
 
     def get_sem_state(self):
         """Mock hardware state for UI. Should be connected to Zeiss API in production."""
@@ -93,6 +283,7 @@ class SEMController:
         mag = None
         wd = self.get_sem_state().get("wd")
 
+        source = "cached/default"
         if self.sem_api:
             hw_px = self.sem_api.get("AP_PIXEL_SIZE", base_pixel_size)
             base_pixel_size = _as_float(hw_px, base_pixel_size)
@@ -101,6 +292,7 @@ class SEMController:
             mag_val = self.sem_api.get("AP_MAG", None)
             mag = _as_float(mag_val, mag_val) if mag_val is not None else None
             wd = _as_float(self.sem_api.get("AP_WD", wd), wd if wd is not None else 0.0)
+            source = "hardware"
             # Keep latest hardware calibration in controller state for downstream consumers.
             self.scan_state['scan_sem_pixel_size_x'] = base_pixel_size
             self.scan_state['scan_sem_pixel_size_y'] = base_pixel_size
@@ -115,6 +307,10 @@ class SEMController:
             "height": height,
             "mag": mag,
             "wd": wd,
+            "source": source,
+            "base_pixel_size": base_pixel_size,
+            "step_x": step_x,
+            "step_y": step_y,
         }
 
     def connect_sem(self):
@@ -141,19 +337,19 @@ class SEMController:
         """Match legacy Zeiss external-scan arming sequence when SEM API is available."""
         if not self.sem_api:
             return
-        self.sem_api.set("DP_BEAM_BLANKED", "Yes")
-        self.sem_api.set("DP_EXT_SCAN_CONTROL", "On")
-        self.sem_api.set("DP_EXT_SCAN_SELECT", "Ext 1")
-        self.sem_api.execute("CMD_UNFREEZE_ALL")
-        self.sem_api.set("DP_BEAM_BLANKED", "No")
+        self._set_sem_param("DP_BEAM_BLANKED", "Yes")
+        self._set_sem_param("DP_EXT_SCAN_CONTROL", "On")
+        self._set_sem_param("DP_EXT_SCAN_SELECT", "Ext 1")
+        self._execute_sem_command("CMD_UNFREEZE_ALL")
+        self._set_sem_param("DP_BEAM_BLANKED", "No")
 
     def _finish_external_scan(self, keep_alive: bool = False):
         """Match legacy Zeiss external-scan stop sequence when SEM API is available."""
         if not self.sem_api or keep_alive:
             return
-        self.sem_api.set("DP_BEAM_BLANKED", "Yes")
-        self.sem_api.set("DP_EXT_SCAN_CONTROL", "Off")
-        self.sem_api.execute("CMD_FREEZE_ALL")
+        self._set_sem_param("DP_BEAM_BLANKED", "Yes")
+        self._set_sem_param("DP_EXT_SCAN_CONTROL", "Off")
+        self._execute_sem_command("CMD_FREEZE_ALL")
 
     def acquire_SE2(self, config: ScanConfig = None, hw_params: dict = None):
         """Alias for plugin compatibility."""
@@ -208,6 +404,8 @@ class SEMController:
 
         if not isinstance(self.detector, AnalogDetector):
             raise ValueError("acquire_standard requires an AnalogDetector.")
+
+        enable_ai = bool(hw_params.get("enable_ai", True))
             
         model = ScanModel(config)
         y_pos, x_pos = model.generate_coordinates()
@@ -215,33 +413,65 @@ class SEMController:
         pulses = model.generate_pulses()
         
         # 1. Prepare Scanner (AO, CO)
-        self.daq.create_ao_task(hw_params['ao_channels'], 1.0/config.dwell_time, volts, hw_params['co_term'])
-        self.daq.create_co_task(hw_params['co_chan'], pulses, hw_params['co_term'])
+        self.daq.create_ao_task(
+            hw_params['ao_channels'],
+            1.0 / config.dwell_time,
+            volts,
+            hw_params['co_term'],
+            hw_params.get('ref_clk_src'),
+            hw_params.get('ref_clk_rate'),
+        )
+        self.daq.create_co_task(
+            hw_params['co_chan'],
+            pulses,
+            hw_params['co_term'],
+            hw_params.get('ref_clk_src'),
+            hw_params.get('ref_clk_rate'),
+            hw_params.get('co_output_buf_size'),
+        )
         
-        # 2. Prepare Detector (AI)
-        det_config = {
-            'num_samples': config.nx * config.ny + config.flyback_nx * config.ny,
-            'ny': config.ny,
-            'nx': config.nx,
-            'clock_src': hw_params['co_term'],
-            'ai_channels': hw_params.get('ai_channels', "Dev1/ai0:1")
-        }
-        self.detector.prepare(det_config)
+        # 2. Prepare Detector (AI) only when explicitly enabled.
+        if enable_ai:
+            det_config = {
+                'num_samples': config.nx * config.ny + config.flyback_nx * config.ny,
+                'ny': config.ny,
+                'nx': config.nx,
+                'clock_src': hw_params['co_term'],
+                'ai_channels': hw_params.get('ai_channels', "Dev1/ai0:1"),
+                'dwell_time': config.dwell_time,
+                'flyback_duration': config.flyback_duration,
+                'flyback_nx': config.flyback_nx,
+                'ref_clk_src': hw_params.get('ref_clk_src'),
+                'ref_clk_rate': hw_params.get('ref_clk_rate'),
+            }
+            self.detector.prepare(det_config)
         
         # 3. Fire!
         self.is_running = True
         try:
             self._prepare_external_scan()
-            self.detector.start()
+            if enable_ai:
+                self.detector.start()
             self.daq.start_all()
             
             self.daq.wait_until_done(timeout=config.ny * config.nx * config.dwell_time * 1.5 + 5.0)
             
             # 4. Collection
-            result = self.detector.get_result()
+            if enable_ai:
+                result = self.detector.get_result()
+            else:
+                result = DetectorResult(
+                    data={
+                        "inlens": np.zeros((config.ny, config.nx + config.flyback_nx), dtype=np.float64),
+                        "se2": np.zeros((config.ny, config.nx + config.flyback_nx), dtype=np.float64),
+                    },
+                    params={"legacy_ao_co_only": True},
+                )
         finally:
             self.daq.stop_all()
-            self.detector.stop()
+            self.daq.close_all()
+            if enable_ai:
+                self.detector.stop()
             self._finish_external_scan(keep_alive=False)
             self.is_running = False
         
@@ -266,46 +496,90 @@ class SEMController:
         )
         return result["bf_image"]
 
-    def acquire_bf_preview(self, ny=256, nx=256, mask=None, dwell_time=10e-6, keep_alive=True, return_dict=True, **kwargs):
+    def acquire_bf_preview(self, ny=500, nx=500, mask=None, step_x=1, step_y=1, dwell_time=20e-6, keep_alive=False, return_dict=True, **kwargs):
         """Compatibility wrapper for BF preview notebooks and scripts."""
-        config = ScanConfig(ny=ny, nx=nx, dwell_time=dwell_time, **kwargs)
-        processor = BFPreviewStreamProcessor(
-            config.ny,
-            config.nx,
-            config.flyback_nx,
-            config.dwell_time,
-            config.flyback_duration,
-            mask=mask,
-        )
-        self._stream_processor = processor
+        self.save_raw_data = False
+        if self.is_simulator:
+            config = ScanConfig(ny=ny, nx=nx, step_x=step_x, step_y=step_y, dwell_time=dwell_time, **kwargs)
+            processor = BFPreviewStreamProcessor(
+                config.ny,
+                config.nx,
+                config.flyback_nx,
+                config.dwell_time,
+                config.flyback_duration,
+                mask=mask,
+            )
+            self._stream_processor = processor
+            worker = threading.Thread(target=processor.run_worker, daemon=True)
+            worker.start()
+            try:
+                hw_params = self._default_hw_params()
+                hw_params.update({
+                    'threshold': kwargs.get('threshold', kwargs.get('ThresholdVal', kwargs.get('thresholdVal', 3.5))),
+                    'detector_y': kwargs.get('detector_y', kwargs.get('ky', 256)),
+                    'detector_x': kwargs.get('detector_x', kwargs.get('kx', 256)),
+                    'mean_hits_per_pattern': kwargs.get('mean_hits_per_pattern', 40),
+                    'address_mode': kwargs.get('address_mode', "uniform"),
+                    'max_hits': kwargs.get('max_hits', 20_000_000),
+                })
+                if "xml_path" in kwargs:
+                    hw_params["xml_path"] = kwargs["xml_path"]
+                self.acquire_streaming(config, hw_params, processor, keep_alive=keep_alive)
+                frame_data = processor.get_frame_data()
+            finally:
+                processor.stop()
+                worker.join(timeout=1.0)
+            if not return_dict:
+                return frame_data["bf_image"]
+            frame_data["config"] = config
+            return frame_data
 
-        worker = threading.Thread(target=processor.run_worker, daemon=True)
-        worker.start()
+        self.scan_state['detector_mask'] = mask
+        self.is_acquiring = True
 
-        hw_params = self._default_hw_params()
-        hw_params.update({
-            'threshold': kwargs.get('threshold', kwargs.get('ThresholdVal', 3.5)),
-            'detector_y': kwargs.get('detector_y', kwargs.get('ky', 256)),
-            'detector_x': kwargs.get('detector_x', kwargs.get('kx', 256)),
-            'mean_hits_per_pattern': kwargs.get('mean_hits_per_pattern', 40),
-            'address_mode': kwargs.get('address_mode', "uniform"),
-            'max_hits': kwargs.get('max_hits', 20_000_000),
-        })
-        self.acquire_streaming(config, hw_params, processor, keep_alive=keep_alive)
+        if self.bf_preview_processor:
+            self.bf_preview_processor.reset()
 
-        processor.hit_queue.join()
-        processor.stop()
-        worker.join(timeout=1.0)
+        try:
+            self.acquire_data(
+                defocus=0,
+                ny=ny,
+                nx=nx,
+                step_y=step_y,
+                step_x=step_x,
+                start_x=kwargs.get('start_x'),
+                start_y=kwargs.get('start_y'),
+                use_epix=True,
+                shutterStart=kwargs.get('shutterStart', 0),
+                thresholdVal=kwargs.get('thresholdVal', kwargs.get('ThresholdVal', kwargs.get('threshold', 3.5))),
+                dwell_time=dwell_time,
+                keep_alive=keep_alive,
+                xml_path=kwargs.get('xml_path'),
+            )
+        finally:
+            if not keep_alive:
+                self.stop_epix_streaming()
+            elif self.device is not None and self.acq_ch is not None:
+                try:
+                    self.device.acq.abort(self.acq_ch)
+                except Exception:
+                    pass
+                try:
+                    self.device.acq.end(self.acq_ch)
+                except Exception:
+                    pass
+            self.is_acquiring = False
 
-        image = processor.get_preview()
+        if self.bf_preview_processor:
+            frame_data = self.bf_preview_processor.get_frame_data()
+            if not return_dict:
+                return frame_data["bf_image"]
+            return frame_data
+
+        image = np.zeros((ny, nx), dtype=np.float32)
         if not return_dict:
             return image
-        return {
-            "bf_image": image,
-            "raw_data": [],
-            "processed_hits": processor.processed_hits,
-            "config": config,
-        }
+        return {"raw_data": None, "bf_image": image, "processed_hits": 0}
 
     def acquire_4d_stem(
         self,
@@ -321,48 +595,322 @@ class SEMController:
         dwell_time=20e-6,
         **kwargs,
     ):
-        """Acquire or simulate a 4D-STEM data cube with shape (ny, nx, ky, kx)."""
-        ny = int(ny)
-        nx = int(nx)
-        detector_y = kwargs.pop("detector_y", None)
-        detector_x = kwargs.pop("detector_x", None)
-        if detector_y is None and detector_x is None and not self.is_simulator and ky == 64 and kx == 64:
-            ky, kx = 256, 256
-        else:
-            ky = int(detector_y if detector_y is not None else ky)
-            kx = int(detector_x if detector_x is not None else kx)
-        config = ScanConfig(
-            ny=ny,
-            nx=nx,
-            step_y=float(step_y),
-            step_x=float(step_x),
-            start_y=float(start_y),
-            start_x=float(start_x),
-            dwell_time=float(dwell_time),
-        )
-        self._last_scan_config = config
+        """Acquire a 4D-STEM data cube using the legacy hardware path."""
+        self.save_raw_data = True
+        if self.is_simulator:
+            config = ScanConfig(
+                ny=int(ny),
+                nx=int(nx),
+                step_y=float(step_y),
+                step_x=float(step_x),
+                start_y=float(start_y),
+                start_x=float(start_x),
+                dwell_time=float(dwell_time),
+            )
+            return acquire_4d_stem_from_detector(
+                self,
+                config,
+                ky=int(kwargs.get("detector_y", ky)),
+                kx=int(kwargs.get("detector_x", kx)),
+                threshold=kwargs.get("threshold", kwargs.get("ThresholdVal", kwargs.get("thresholdVal", 10))),
+                defocus=float(defocus),
+                xml_path=kwargs.get("xml_path"),
+            )
 
-        return acquire_4d_stem_from_detector(
-            self,
-            config,
-            ky=ky,
-            kx=kx,
-            threshold=kwargs.get("threshold", kwargs.get("ThresholdVal", 3.5)),
-            defocus=float(defocus),
-        )
+        try:
+            self.acquire_data(
+                defocus=defocus,
+                ny=int(ny),
+                nx=int(nx),
+                step_y=step_y,
+                step_x=step_x,
+                start_x=start_x,
+                start_y=start_y,
+                use_epix=True,
+                dwell_time=dwell_time,
+                thresholdVal=kwargs.get("thresholdVal", kwargs.get("ThresholdVal", kwargs.get("threshold", 10))),
+                xml_path=kwargs.get("xml_path"),
+            )
+            return self.process_4dstem()
+        finally:
+            self.stop_epix_streaming(clear_raw_hits=False)
 
     def acquire_4dstem(self, *args, **kwargs):
         """Legacy alias for older notebooks and plugin code."""
         return self.acquire_4d_stem(*args, **kwargs)
 
-    def stop_epix_streaming(self):
+    def process_4dstem(self, data_path=None):
+        """Legacy 4D-STEM reconstruction from raw TPX3 hits."""
+        if self._raw_epix_hits:
+            normalized_chunks = [self._normalize_tpx3_hits(chunk) for chunk in self._raw_epix_hits]
+            normalized_chunks = [chunk for chunk in normalized_chunks if len(chunk) > 0]
+            if normalized_chunks:
+                arr = np.concatenate(normalized_chunks)
+            else:
+                arr = np.zeros(0, dtype=self._hits_dtype)
+        elif data_path:
+            file_stats = os.stat(data_path)
+            n_hits = int((file_stats.st_size) * 8 / 128)
+            with open(data_path, 'rb') as f_raw:
+                data_raw = f_raw.read(16 * n_hits)
+            arr = np.frombuffer(data_raw, dtype=self._hits_dtype)
+        else:
+            arr = np.zeros(0, dtype=self._hits_dtype)
+        toa, address = arr['toa'], arr['address']
+
+        indices = np.argsort(toa)
+        toa_s, addr_s = toa[indices], address[indices]
+        scan_Nx = self.scan_state['nx']
+        scan_Ny = self.scan_state['ny']
+        scan_Nx_all = scan_Nx + self.scan_state['flyback_nx']
+        dt = 1.5625e-09
+        t_pixel = self.scan_state['dwell_time']
+        t_flyback = self.scan_state['flyback_dur']
+        t_line = t_flyback + t_pixel * scan_Nx
+        t_dstart = self.scan_state['shutterStart'] * dt
+
+        scan_Nx_incl_flyb = scan_Nx + 1
+        N_pixel_incl_flyb = scan_Ny * scan_Nx_incl_flyb
+        scan_pixel_dt = np.zeros((scan_Ny, scan_Nx_incl_flyb, 2))
+        dt_dstart = t_dstart / dt
+        dt_pixel = t_pixel / dt
+        dt_flyback = t_flyback / dt
+        dt_line = t_line / dt
+
+        for i_row in range(scan_Ny):
+            for i_line in range(scan_Nx_incl_flyb):
+                if i_line == 0:
+                    dt_pstart = dt_dstart + i_row * dt_line
+                else:
+                    dt_pstart = dt_dstart + dt_flyback + i_row * dt_line + (i_line - 1) * dt_pixel
+                scan_pixel_dt[i_row, i_line, 0] = dt_pstart
+
+        dt_pixel_matrix = np.ones((scan_pixel_dt.shape[0], scan_pixel_dt.shape[1])) * dt_pixel
+        dt_pixel_matrix[:, 0] = dt_flyback
+        scan_pixel_dt[:, :, 1] = scan_pixel_dt[:, :, 0] + dt_pixel_matrix
+        scan_pixel_dt_flat = scan_pixel_dt.reshape(N_pixel_incl_flyb, 2)
+
+        pixel_indices = np.searchsorted(scan_pixel_dt_flat[:, 1], toa_s, side='right')
+        valid = (pixel_indices >= 0) & (pixel_indices < N_pixel_incl_flyb)
+
+        data4d_imgNy = 256
+        data4d_imgNx = 256
+        data4d = np.zeros((scan_Ny, scan_Nx_incl_flyb, data4d_imgNy, data4d_imgNx), dtype=np.float32)
+        det_y, det_x = np.unravel_index(addr_s[valid], (data4d_imgNy, data4d_imgNx))
+        scan_indices = pixel_indices[valid]
+        scan_y, scan_x = np.unravel_index(scan_indices, (scan_Ny, scan_Nx_incl_flyb))
+        np.add.at(data4d, (scan_y, scan_x, det_y, det_x), 1)
+        return data4d[:, 1:, :, :]
+
+    def stop_epix_streaming(self, clear_raw_hits=True):
         """Legacy name used by earlier BF preview scripts."""
         if self._stream_processor:
             self._stream_processor.stop()
+        if self.bf_preview_processor:
+            self.bf_preview_processor.stop()
+            self.bf_preview_processor = None
+        if self.sem_api:
+            self._set_sem_param("DP_BEAM_BLANKED", "Yes")
+            self._set_sem_param("DP_EXT_SCAN_CONTROL", "Off")
+            self._execute_sem_command("CMD_FREEZE_ALL")
+        if self.device is not None:
+            if self.acq_ch is not None:
+                try:
+                    self.device.acq.abort(self.acq_ch)
+                except Exception:
+                    pass
+                try:
+                    self.device.acq.end(self.acq_ch)
+                except Exception:
+                    pass
+            try:
+                for boardId in reversed(self.boardIds):
+                    self.device.board.powerOff(boardId)
+            except Exception:
+                pass
+            try:
+                self.device.close()
+            except Exception:
+                pass
+            try:
+                self.device.finalize()
+            except Exception:
+                pass
         if isinstance(self.detector, TPX3Detector):
-            self.detector.stop()
+            try:
+                self.detector.stop()
+            except Exception:
+                pass
         self.device = None
+        self.boardIds = []
+        self.acq_ch = None
+        if clear_raw_hits:
+            self._raw_epix_hits = []
         self.is_running = False
+
+    def acquire_data(self, defocus=0, ny=500, nx=500, step_y=1, step_x=1, start_x=None, start_y=None, dwell_time=20e-6, use_epix=False, shutterStart=0, thresholdVal=3.5, **kwargs):
+        """Legacy hardware acquisition path used by the old BF preview flow."""
+        if self.device is None:
+            if self.sem_api:
+                self._set_sem_param("DP_BEAM_BLANKED", "Yes")
+                self._set_sem_param("DP_EXT_SCAN_CONTROL", "On")
+                self._set_sem_param("DP_EXT_SCAN_SELECT", "Ext 1")
+                self._execute_sem_command("CMD_UNFREEZE_ALL")
+
+            self.setup_scan(
+                ny=ny,
+                nx=nx,
+                step_y=step_y,
+                step_x=step_x,
+                start_x=start_x,
+                start_y=start_y,
+                use_epix=use_epix,
+                dwell_time=dwell_time,
+            )
+            self.generate_pulses(dwell_time=dwell_time)
+            ss = self.scan_state
+
+            if use_epix:
+                self.set_up_epix(shutterStart, thresholdVal, xml_path=kwargs.get("xml_path"))
+
+            wd = self._get_sem_param("AP_WD", 0.01)
+            self._set_sem_param("AP_WD", wd + defocus)
+            logger.info("SEM WD configured with %sm defocus.", defocus)
+        else:
+            ss = self.scan_state
+
+        try:
+            import nidaqmx
+            from nidaqmx.constants import AcquisitionType, Edge, Level
+            from nidaqmx.types import CtrTime
+        except ImportError:
+            nidaqmx = None
+
+        if nidaqmx is None:
+            if use_epix and hasattr(self, 'dataFunc') and self.dataFunc:
+                dtype_hits = np.dtype([('address', '<u4'), ('tot', '<u4'), ('toa', '<u8')])
+                mock_hits = np.zeros(1000, dtype=dtype_hits)
+                mock_hits['address'] = np.random.randint(0, 256 * 256, 1000)
+                mock_hits['toa'] = (shutterStart + np.linspace(0, 1e7, 1000)).astype(np.uint64)
+                mock_hits['tot'] = np.random.randint(10, 100, 1000)
+                self.dataFunc(mock_hits, {'shutterStart': shutterStart})
+            return None
+
+        hp = self.hardware_params
+        with nidaqmx.Task() as co_task, nidaqmx.Task() as ao_task:
+            co_time_data = [CtrTime(pulse[0], pulse[1]) for pulse in ss['list_pulses']]
+
+            co_channel = co_task.co_channels.add_co_pulse_chan_time(
+                "Dev1/ctr0",
+                name_to_assign_to_channel="CO_Channel",
+                idle_state=Level.HIGH,
+                initial_delay=0.05,
+            )
+            co_task.timing.cfg_implicit_timing(sample_mode=AcquisitionType.FINITE, samps_per_chan=len(co_time_data))
+            co_task.timing.ref_clk_src = "/Dev1/PFI0"
+            co_task.timing.ref_clk_rate = 20000000
+            co_channel.co_pulse_term = "/Dev1/PFI12"
+            co_task.out_stream.output_buf_size = kwargs.get('co_output_buf_size', 1000000)
+            co_task.write(co_time_data)
+
+            ao_task.ao_channels.add_ao_voltage_chan(
+                "Dev1/ao0:1",
+                name_to_assign_to_channel="AO_Channel",
+                min_val=-hp['SEM_ext_maxVolt_x'],
+                max_val=hp['SEM_ext_maxVolt_x'],
+            )
+            ao_task.timing.cfg_samp_clk_timing(
+                rate=1 / dwell_time,
+                source="/Dev1/PFI12",
+                active_edge=Edge.FALLING,
+                sample_mode=AcquisitionType.FINITE,
+                samps_per_chan=ss['total_n'],
+            )
+            ao_task.timing.ref_clk_src = "/Dev1/PFI0"
+            ao_task.timing.ref_clk_rate = 20000000
+            ao_task.write(ss['scan_pos_volt'])
+
+            if self.sem_api:
+                self._set_sem_param("DP_BEAM_BLANKED", "No")
+            if use_epix and self.device is not None and self.acq_ch is not None and self.dataFunc:
+                self.device.acq.setDataCallback(self.acq_ch, self.dataFunc)
+                self.device.acq.begin(self.acq_ch)
+
+            ao_task.start()
+            co_task.start()
+            co_task.wait_until_done(timeout=ss['acq_dur'] + 3)
+            co_task.stop()
+            ao_task.stop()
+            if not kwargs.get("keep_alive", False) and self.sem_api:
+                self._set_sem_param("DP_BEAM_BLANKED", "Yes")
+        return None
+
+    def set_up_epix(self, shutterStart, thresholdVal, xml_path=None):
+        """Legacy TPX3 setup path used by the old BF preview flow."""
+        from ..drivers.tpx3 import advs
+
+        self.scan_state['shutterStart'] = shutterStart
+
+        if self.device is not None:
+            logger.info("Reusing existing detector handles for persistent streaming.")
+        else:
+            self.device = advs.Device()
+            self.device.open('usb:ix:0')
+            self.boardIds = self.device.board.getBoardIds()
+            for boardId in self.boardIds:
+                self.device.board.powerOn(boardId)
+
+            self.device.chip.refresh()
+            self.device.bias.setBias('0', 50)
+            thresholds = self.device.chip.getThresholdIds()
+
+            config_path = xml_path or r"C:\Main\Software\Python\_Projects\2024_Timepix\E10-W0128.xml"
+            with open(config_path, "rb") as f:
+                xml_string = f.read().decode("utf-8")
+
+            self.device.config.load("xml", xml_string)
+            self.device.chip.setThreshold(thresholds[0], thresholdVal)
+            self.device.chip.getThreshold('0')
+            self.device.chip.selectMode('0:tpx3-dd-toa-tot')
+            self.device.trigger.selectMode('hardware-start-shutter-duration')
+            self.device.trigger.setShutterDuration(self.scan_state['acq_dur'])
+
+            self.acquisition_metadata = {}
+            self._raw_epix_hits = []
+
+            def dataFunc(acq_data, metadata):
+                self.acquisition_metadata = metadata
+                normalized_hits = self._normalize_tpx3_hits(acq_data)
+                if self.bf_preview_processor:
+                    self.bf_preview_processor.add_chunk(normalized_hits, metadata)
+                if self.save_raw_data:
+                    self._raw_epix_hits.append(normalized_hits.copy())
+
+            self.dataFunc = dataFunc
+            self.acq_ch = self.device.acq.getChannelIds()[0]
+
+        params_match = (
+            self.bf_preview_processor is not None and
+            self.bf_preview_processor.nx == self.scan_state['nx'] and
+            self.bf_preview_processor.ny == self.scan_state['ny'] and
+            self.bf_preview_processor.dwell_time == self.scan_state['dwell_time']
+        )
+
+        if params_match:
+            self.bf_preview_processor.reset()
+        else:
+            self.bf_preview_processor = BFPreviewStreamProcessor(
+                ny=self.scan_state['ny'],
+                nx=self.scan_state['nx'],
+                flyback_nx=self.scan_state['flyback_nx'],
+                dwell_time=self.scan_state['dwell_time'],
+                flyback_dur=self.scan_state['flyback_dur'],
+                mask=self.scan_state.get('detector_mask'),
+                shutter_sync_callback=self._update_shutter_start,
+            )
+            self._stream_processor = self.bf_preview_processor
+            worker = threading.Thread(target=self.bf_preview_processor.run_worker, daemon=True)
+            worker.start()
 
     def acquire_streaming(self, config: ScanConfig, hw_params: dict, stream_processor, keep_alive=True):
         """
@@ -370,6 +918,14 @@ class SEMController:
         """
         if not getattr(self.detector, "produces_tpx3_hits", False):
             raise ValueError("acquire_streaming requires a detector that produces TPX3-style hits.")
+
+        print(
+            "acquire_streaming: "
+            f"nx={int(config.nx)}, ny={int(config.ny)}, "
+            f"step_x={float(config.step_x)}, step_y={float(config.step_y)}, "
+            f"dwell_us={float(config.dwell_time) * 1e6:.3f}, "
+            f"threshold={float(hw_params.get('threshold', 3.5))}"
+        )
 
         model = ScanModel(config)
         y_pos, x_pos = model.generate_coordinates()
@@ -384,15 +940,29 @@ class SEMController:
             'kx': hw_params.get('detector_x', hw_params.get('kx', 256)),
             'defocus': hw_params.get('defocus', 0.0),
         }
-        for key in ("mean_hits_per_pattern", "seed", "address_mode", "max_hits"):
+        for key in ("mean_hits_per_pattern", "seed", "address_mode", "max_hits", "xml_path"):
             if key in hw_params:
                 det_config[key] = hw_params[key]
         if not self.detector.prepare(det_config):
             raise RuntimeError("TPX3 detector prepare failed.")
         
         # 2. Prepare Scanner
-        self.daq.create_ao_task(hw_params['ao_channels'], 1.0/config.dwell_time, volts, hw_params['co_term'])
-        self.daq.create_co_task(hw_params['co_chan'], pulses, hw_params['co_term'])
+        self.daq.create_ao_task(
+            hw_params['ao_channels'],
+            1.0 / config.dwell_time,
+            volts,
+            hw_params['co_term'],
+            hw_params.get('ref_clk_src'),
+            hw_params.get('ref_clk_rate'),
+        )
+        self.daq.create_co_task(
+            hw_params['co_chan'],
+            pulses,
+            hw_params['co_term'],
+            hw_params.get('ref_clk_src'),
+            hw_params.get('ref_clk_rate'),
+            hw_params.get('co_output_buf_size'),
+        )
 
         # 3. Fire!
         self.is_running = True
@@ -409,12 +979,17 @@ class SEMController:
             completed = True
         finally:
             # 4. Finalize
-            if not keep_alive or not completed:
-                self.detector.stop()
-                self.daq.stop_all()
-                self._finish_external_scan(keep_alive=False)
-            else:
+            self.daq.stop_all()
+            self.daq.close_all()
+            if keep_alive and completed and isinstance(self.detector, TPX3Detector):
+                try:
+                    self.detector.driver.end_acquisition()
+                except Exception:
+                    logger.exception("Failed to end persistent TPX3 acquisition cleanly.")
                 self._finish_external_scan(keep_alive=True)
+            else:
+                self.detector.stop()
+                self._finish_external_scan(keep_alive=False)
             self.is_running = False
         
         return True # Result is processed asynchronously in stream_processor
