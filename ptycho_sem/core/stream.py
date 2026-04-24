@@ -137,10 +137,52 @@ def mark_touched_pixels(toa_arr, addr_arr, dt_dstart, dt_line, dt_flyback, dt_pi
             touched_flat[idx] = True
 
 
+def accumulate_hits_vectorized(toa_arr, addr_arr, dt_dstart, dt_line, dt_flyback, dt_pixel,
+                               scan_Nx_incl_flyb, scan_Ny, detector_mask, out_buffer_flat, touched_flat):
+    """Map one hit chunk to scan pixels and accumulate counts with NumPy."""
+    if len(toa_arr) == 0:
+        return 0
+
+    addr = np.asarray(addr_arr, dtype=np.uint32)
+    dx = (addr & 0xFF).astype(np.intp, copy=False)
+    dy = ((addr >> 8) & 0xFF).astype(np.intp, copy=False)
+    det_valid = detector_mask[dy, dx]
+    if not np.any(det_valid):
+        return 0
+
+    t_rel = np.asarray(toa_arr, dtype=np.float64) - float(dt_dstart)
+    valid = det_valid & (t_rel >= 0)
+    if not np.any(valid):
+        return 0
+
+    row = np.floor_divide(t_rel, float(dt_line)).astype(np.intp, copy=False)
+    valid &= row < int(scan_Ny)
+    if not np.any(valid):
+        return 0
+
+    t_in_line = np.remainder(t_rel, float(dt_line))
+    col = np.empty_like(row)
+    in_flyback = t_in_line < float(dt_flyback)
+    col[in_flyback] = 0
+    col[~in_flyback] = 1 + np.floor_divide(
+        t_in_line[~in_flyback] - float(dt_flyback),
+        float(dt_pixel),
+    ).astype(np.intp, copy=False)
+    valid &= col < int(scan_Nx_incl_flyb)
+    if not np.any(valid):
+        return 0
+
+    idx = row[valid] * int(scan_Nx_incl_flyb) + col[valid]
+    unique_idx, counts = np.unique(idx, return_counts=True)
+    out_buffer_flat[unique_idx] = counts.astype(out_buffer_flat.dtype, copy=False)
+    touched_flat[unique_idx] = True
+    return int(idx.size)
+
+
 class BFPreviewStreamProcessor:
     """Legacy-style BF preview processor with queue-based background processing."""
 
-    def __init__(self, ny, nx, flyback_nx, dwell_time, flyback_dur, mask=None, shutter_sync_callback=None):
+    def __init__(self, ny, nx, flyback_nx, dwell_time, flyback_dur, mask=None, shutter_sync_callback=None, frame_callback=None):
         self.ny = ny
         self.nx = nx
         self.flyback_nx = flyback_nx
@@ -172,6 +214,7 @@ class BFPreviewStreamProcessor:
         self._hits_dtype = np.dtype([("address", "<u4"), ("tot", "<u4"), ("toa", "<u8")])
         self._frame_complete = True
         self.shutter_sync_callback = shutter_sync_callback
+        self.frame_callback = frame_callback
 
     @property
     def dwell_time(self):
@@ -278,6 +321,14 @@ class BFPreviewStreamProcessor:
         if len(hits) > 0:
             self.hit_queue.put((hits, metadata))
 
+    def _notify_frame_callback(self):
+        if not callable(self.frame_callback):
+            return
+        try:
+            self.frame_callback(self.get_preview())
+        except Exception:
+            logger.exception("BFPreviewStreamProcessor: failed to publish preview frame.")
+
     def run_worker(self):
         self.is_running = True
         while self.is_running:
@@ -293,7 +344,7 @@ class BFPreviewStreamProcessor:
                     if metadata is not None and "shutterStart" in metadata:
                         self.set_shutter_start(metadata["shutterStart"])
 
-                    process_hits_replacement(
+                    valid_hits = accumulate_hits_vectorized(
                         hits["toa"],
                         hits["address"],
                         self.shutter_start,
@@ -304,20 +355,9 @@ class BFPreviewStreamProcessor:
                         self.ny,
                         self.mask,
                         self.buffer_flat,
-                    )
-                    mark_touched_pixels(
-                        hits["toa"],
-                        hits["address"],
-                        self.shutter_start,
-                        self.dt_line,
-                        self.dt_flyback,
-                        self.dt_pixel,
-                        self.scan_Nx_incl_flyb,
-                        self.ny,
-                        self.mask,
                         self.touched_flat,
                     )
-                    self.processed_hits += len(hits)
+                    self.processed_hits += valid_hits
                     self.chunks_received += 1
                     print(
                         "BFPreviewStreamProcessor: "
@@ -325,6 +365,7 @@ class BFPreviewStreamProcessor:
                         f"chunks_received={self.chunks_received}, "
                         f"processed_hits={self.processed_hits}"
                     )
+                self._notify_frame_callback()
             except Exception:
                 logger.exception("ERROR in BFPreviewStreamProcessor worker.")
             finally:

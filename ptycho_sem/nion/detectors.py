@@ -357,9 +357,12 @@ class BFPreviewDetectorDevice(camera_base.CameraDevice3):
             or self.stream_processor.ny != int(ny)
             or self.stream_processor.nx != int(nx)
             or abs(float(self.stream_processor.dwell_time) - float(dwell)) > 1e-15
+            or self.__worker_thread is None
+            or not self.__worker_thread.is_alive()
         )
         if not needs_new:
             self.stream_processor.shutter_sync_callback = self._sync_controller_shutter_start
+            self.stream_processor.frame_callback = self._cache_latest_frame
             self.stream_processor.set_mask(self._mask_array)
             return
 
@@ -376,6 +379,7 @@ class BFPreviewDetectorDevice(camera_base.CameraDevice3):
             flyback_dur=10e-6,
             mask=self._mask_array,
             shutter_sync_callback=self._sync_controller_shutter_start,
+            frame_callback=self._cache_latest_frame,
         )
         self.__worker_thread = threading.Thread(target=self.stream_processor.run_worker, daemon=True)
         self.__worker_thread.start()
@@ -383,6 +387,10 @@ class BFPreviewDetectorDevice(camera_base.CameraDevice3):
     def _sync_controller_shutter_start(self, shutter_start: float) -> None:
         if hasattr(self.controller, "scan_state"):
             self.controller.scan_state["shutterStart"] = float(shutter_start)
+
+    def _cache_latest_frame(self, frame: np.ndarray) -> None:
+        with self.__frame_lock:
+            self._latest_frame = np.array(frame, copy=True)
 
     def start_live(self) -> None:
         if not self.__is_playing:
@@ -448,14 +456,6 @@ class BFPreviewDetectorDevice(camera_base.CameraDevice3):
     def stop_live(self) -> None:
         if self.__is_playing:
             self.__live_stop.set()
-            expected_scan_time = max(
-                float(getattr(self, "_BFPreviewDetectorDevice__exposure_ms", 100.0)) / 1000.0,
-                self.get_current_dwell_time() * float(getattr(self, "ny", 1)) * float(getattr(self, "nx", 1)) + 1.0,
-            )
-            deadline = time.time() + expected_scan_time + 5.0
-            while self.__acq_thread and self.__acq_thread.is_alive() and time.time() < deadline:
-                self.__acq_thread.join(timeout=0.2)
-
             if hasattr(self.controller, "stop_epix_streaming"):
                 self.controller.stop_epix_streaming()
             else:
@@ -465,12 +465,22 @@ class BFPreviewDetectorDevice(camera_base.CameraDevice3):
                     self.controller.daq.stop_all()
                     self.controller.daq.close_all()
 
+            expected_scan_time = max(
+                float(getattr(self, "_BFPreviewDetectorDevice__exposure_ms", 100.0)) / 1000.0,
+                self.get_current_dwell_time() * float(getattr(self, "ny", 1)) * float(getattr(self, "nx", 1)) + 1.0,
+            )
+            deadline = time.time() + expected_scan_time + 5.0
+            while self.__acq_thread and self.__acq_thread.is_alive() and time.time() < deadline:
+                self.__acq_thread.join(timeout=0.2)
+
             if self.__acq_thread and self.__acq_thread.is_alive():
                 self.__acq_thread.join(timeout=1.0)
             if self.stream_processor:
                 self.stream_processor.stop()
             if self.__worker_thread and self.__worker_thread.is_alive():
                 self.__worker_thread.join(timeout=1.0)
+            self.stream_processor = None
+            self.__worker_thread = None
             self.__is_playing = False
 
     def acquire_image(self) -> typing.Dict[str, typing.Any]:

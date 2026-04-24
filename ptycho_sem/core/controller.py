@@ -7,7 +7,7 @@ import numpy as np
 
 from .scan import ScanConfig, ScanModel
 from .detector import BaseDetector, AnalogDetector, TPX3Detector, SimulatedTPX3Detector, DetectorResult
-from .fourd import acquire_4d_stem_from_detector
+from .fourd import acquire_4d_stem_from_detector, hits_to_4d, simulate_tpx3_hits
 from .stream import BFPreviewStreamProcessor
 from .simulator import SEMSimulator
 from ..drivers.daq import DAQDriver
@@ -30,6 +30,7 @@ class SEMController:
         self._preview_thread = None
         self._preview_stop = threading.Event()
         self._stream_processor = None
+        self._fallback_stream_detector = SimulatedTPX3Detector()
         self._last_scan_config = ScanConfig()
         self.device = None
         self.boardIds = []
@@ -618,6 +619,30 @@ class SEMController:
             )
 
         try:
+            from ..drivers.tpx3 import _ADVS_AVAILABLE
+        except Exception:
+            _ADVS_AVAILABLE = False
+
+        if not _ADVS_AVAILABLE:
+            logger.warning("TPX3 SDK is unavailable; using simulated 4D-STEM acquisition fallback.")
+            return self._simulate_4d_stem_fallback(
+                defocus=defocus,
+                ny=ny,
+                nx=nx,
+                ky=kwargs.get("detector_y", ky),
+                kx=kwargs.get("detector_x", kx),
+                step_y=step_y,
+                step_x=step_x,
+                start_y=start_y,
+                start_x=start_x,
+                dwell_time=dwell_time,
+                mean_hits_per_pattern=kwargs.get("mean_hits_per_pattern"),
+                max_hits=kwargs.get("max_hits", 2_000_000),
+                address_mode=kwargs.get("address_mode"),
+                seed=kwargs.get("seed"),
+            )
+
+        try:
             self.acquire_data(
                 defocus=defocus,
                 ny=int(ny),
@@ -634,6 +659,64 @@ class SEMController:
             return self.process_4dstem()
         finally:
             self.stop_epix_streaming(clear_raw_hits=False)
+
+    def _simulate_4d_stem_fallback(
+        self,
+        *,
+        defocus=0.0,
+        ny=64,
+        nx=64,
+        ky=64,
+        kx=64,
+        step_y=1.0,
+        step_x=1.0,
+        start_y=0.0,
+        start_x=0.0,
+        dwell_time=20e-6,
+        mean_hits_per_pattern=None,
+        max_hits=2_000_000,
+        address_mode=None,
+        seed=None,
+    ):
+        config = ScanConfig(
+            ny=int(ny),
+            nx=int(nx),
+            step_y=float(step_y),
+            step_x=float(step_x),
+            start_y=float(start_y),
+            start_x=float(start_x),
+            dwell_time=float(dwell_time),
+        )
+        self._last_scan_config = config
+
+        base_mean_hits = 4 if int(config.ny) * int(config.nx) > 65536 else 128
+        mean_hits = int(mean_hits_per_pattern) if mean_hits_per_pattern is not None else base_mean_hits
+        max_hits = int(max_hits)
+        expected_hits = int(config.ny) * int(config.nx) * int(mean_hits)
+        if expected_hits > max_hits:
+            mean_hits = max(1, max_hits // max(1, int(config.ny) * int(config.nx)))
+
+        if seed is None:
+            seed = self._fallback_stream_detector._scan_index + 1
+            self._fallback_stream_detector._scan_index += 1
+
+        hits, metadata = simulate_tpx3_hits(
+            config,
+            ky=int(ky),
+            kx=int(kx),
+            defocus=float(defocus),
+            mean_hits_per_pattern=mean_hits,
+            seed=int(seed),
+            address_mode=str(address_mode or ("uniform" if int(config.ny) * int(config.nx) > 65536 else "pattern")),
+            max_hits=max_hits,
+        )
+        return hits_to_4d(
+            hits,
+            config,
+            ky=int(ky),
+            kx=int(kx),
+            shutter_start_ticks=metadata["shutterStart"],
+        )
 
     def acquire_4dstem(self, *args, **kwargs):
         """Legacy alias for older notebooks and plugin code."""
@@ -741,6 +824,10 @@ class SEMController:
                 self.detector.stop()
             except Exception:
                 pass
+        try:
+            self._fallback_stream_detector.stop()
+        except Exception:
+            pass
         self.device = None
         self.boardIds = []
         self.acq_ch = None
@@ -943,8 +1030,16 @@ class SEMController:
         for key in ("mean_hits_per_pattern", "seed", "address_mode", "max_hits", "xml_path"):
             if key in hw_params:
                 det_config[key] = hw_params[key]
-        if not self.detector.prepare(det_config):
-            raise RuntimeError("TPX3 detector prepare failed.")
+        active_detector = self.detector
+        if not active_detector.prepare(det_config):
+            if isinstance(active_detector, TPX3Detector):
+                logger.warning(
+                    "TPX3 detector prepare failed; using SimulatedTPX3Detector for this streaming scan."
+                )
+                active_detector = self._fallback_stream_detector
+                active_detector.prepare(det_config)
+            else:
+                raise RuntimeError("TPX3 detector prepare failed.")
         
         # 2. Prepare Scanner
         self.daq.create_ao_task(
@@ -971,7 +1066,7 @@ class SEMController:
         completed = False
         try:
             self._prepare_external_scan()
-            if not self.detector.start(dur, callback_func=stream_processor.add_chunk):
+            if not active_detector.start(dur, callback_func=stream_processor.add_chunk):
                 raise RuntimeError("TPX3 detector start failed.")
             
             self.daq.start_all()
@@ -981,14 +1076,14 @@ class SEMController:
             # 4. Finalize
             self.daq.stop_all()
             self.daq.close_all()
-            if keep_alive and completed and isinstance(self.detector, TPX3Detector):
+            if keep_alive and completed and isinstance(active_detector, TPX3Detector):
                 try:
-                    self.detector.driver.end_acquisition()
+                    active_detector.driver.end_acquisition()
                 except Exception:
                     logger.exception("Failed to end persistent TPX3 acquisition cleanly.")
                 self._finish_external_scan(keep_alive=True)
             else:
-                self.detector.stop()
+                active_detector.stop()
                 self._finish_external_scan(keep_alive=False)
             self.is_running = False
         
