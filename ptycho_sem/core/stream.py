@@ -6,13 +6,26 @@ import logging
 logger = logging.getLogger(__name__)
 
 try:
-    from numba import njit
+    from numba import njit, prange
     _NUMBA_AVAILABLE = True
 except ImportError:
     _NUMBA_AVAILABLE = False
 
 
 if _NUMBA_AVAILABLE:
+    @njit(cache=True, parallel=True)
+    def _accumulate_sorted_preview_hits_numba(
+        row_offsets, cols_sorted, out_buffer_flat, touched_flat, scan_Ny, scan_Nx_incl_flyb
+    ):
+        for row in prange(scan_Ny):
+            start = row_offsets[row]
+            end = row_offsets[row + 1]
+            base = row * scan_Nx_incl_flyb
+            for i in range(start, end):
+                idx = base + cols_sorted[i]
+                out_buffer_flat[idx] += 1
+                touched_flat[idx] = True
+
     @njit(cache=True)
     def process_hits_replacement(toa_arr, addr_arr, dt_dstart, dt_line, dt_flyback, dt_pixel,
                                  scan_Nx_incl_flyb, scan_Ny, detector_mask, out_buffer_flat):
@@ -37,7 +50,7 @@ if _NUMBA_AVAILABLE:
 
             if col < scan_Nx_incl_flyb:
                 idx = row * scan_Nx_incl_flyb + col
-                out_buffer_flat[idx] = 0
+                # Keep prior pixel value instead of forcing touched pixels to zero first.
 
         for i in range(len(toa_arr)):
             addr = addr_arr[i]
@@ -62,6 +75,11 @@ if _NUMBA_AVAILABLE:
                 idx = row * scan_Nx_incl_flyb + col
                 out_buffer_flat[idx] += 1
 else:
+    def _accumulate_sorted_preview_hits_numba(
+        row_offsets, cols_sorted, out_buffer_flat, touched_flat, scan_Ny, scan_Nx_incl_flyb
+    ):
+        raise RuntimeError("Numba is not available.")
+
     def process_hits_replacement(toa_arr, addr_arr, dt_dstart, dt_line, dt_flyback, dt_pixel,
                                  scan_Nx_incl_flyb, scan_Ny, detector_mask, out_buffer_flat):
         for i in range(len(toa_arr)):
@@ -85,7 +103,7 @@ else:
 
             if col < scan_Nx_incl_flyb:
                 idx = row * scan_Nx_incl_flyb + col
-                out_buffer_flat[idx] = 0
+                # Keep prior pixel value instead of forcing touched pixels to zero first.
 
         for i in range(len(toa_arr)):
             addr = int(addr_arr[i])
@@ -172,9 +190,30 @@ def accumulate_hits_vectorized(toa_arr, addr_arr, dt_dstart, dt_line, dt_flyback
     if not np.any(valid):
         return 0
 
-    idx = row[valid] * int(scan_Nx_incl_flyb) + col[valid]
+    row_valid = row[valid].astype(np.int64, copy=False)
+    col_valid = col[valid].astype(np.int64, copy=False)
+
+    if _NUMBA_AVAILABLE:
+        order = np.argsort(row_valid, kind="stable")
+        rows_sorted = row_valid[order]
+        cols_sorted = col_valid[order]
+        row_counts = np.bincount(rows_sorted, minlength=int(scan_Ny)).astype(np.int64, copy=False)
+        row_offsets = np.empty(int(scan_Ny) + 1, dtype=np.int64)
+        row_offsets[0] = 0
+        np.cumsum(row_counts, out=row_offsets[1:])
+        _accumulate_sorted_preview_hits_numba(
+            row_offsets,
+            cols_sorted,
+            out_buffer_flat,
+            touched_flat,
+            int(scan_Ny),
+            int(scan_Nx_incl_flyb),
+        )
+        return int(rows_sorted.size)
+
+    idx = row_valid * int(scan_Nx_incl_flyb) + col_valid
     unique_idx, counts = np.unique(idx, return_counts=True)
-    out_buffer_flat[unique_idx] = counts.astype(out_buffer_flat.dtype, copy=False)
+    out_buffer_flat[unique_idx] += counts.astype(out_buffer_flat.dtype, copy=False)
     touched_flat[unique_idx] = True
     return int(idx.size)
 
@@ -196,6 +235,7 @@ class BFPreviewStreamProcessor:
         self.buffer_flat = np.zeros(self.ny * self.scan_Nx_incl_flyb, dtype=np.uint32)
         self.previous_buffer_flat = np.zeros_like(self.buffer_flat)
         self.touched_flat = np.zeros(self.ny * self.scan_Nx_incl_flyb, dtype=np.bool_)
+        self.covered_flat = np.zeros(self.ny * self.scan_Nx_incl_flyb, dtype=np.bool_)
         self.raw_hits_list = []
 
         if mask is None:
@@ -215,6 +255,31 @@ class BFPreviewStreamProcessor:
         self._frame_complete = True
         self.shutter_sync_callback = shutter_sync_callback
         self.frame_callback = frame_callback
+        self.pending_hits = 0
+        self.accepting_hits = True
+
+    def _reset_frame_state(self, clear_image=False, clear_queue=False):
+        if clear_image:
+            self.previous_buffer_flat.fill(0)
+        else:
+            self.previous_buffer_flat[:] = self.buffer_flat
+        self.buffer_flat.fill(0)
+        self.touched_flat.fill(False)
+        self.covered_flat.fill(False)
+        self.raw_hits_list = []
+        self.is_shutter_synced = False
+        self.processed_hits = 0
+        self.chunks_received = 0
+        self._frame_complete = False
+        if clear_queue:
+            while not self.hit_queue.empty():
+                try:
+                    item = self.hit_queue.get_nowait()
+                    if item.get("kind") == "hits":
+                        self.pending_hits = max(0, self.pending_hits - len(item.get("hits", ())))
+                    self.hit_queue.task_done()
+                except queue.Empty:
+                    break
 
     @property
     def dwell_time(self):
@@ -283,43 +348,80 @@ class BFPreviewStreamProcessor:
 
     def reset(self, clear_image=False):
         with self.data_lock:
-            if clear_image:
-                self.previous_buffer_flat.fill(0)
-            else:
-                self.previous_buffer_flat[:] = self.buffer_flat
-            self.buffer_flat.fill(0)
-            self.touched_flat.fill(False)
-            self.raw_hits_list = []
-            self.is_shutter_synced = False
-            self.processed_hits = 0
-            self.chunks_received = 0
-            self._frame_complete = False
-            while not self.hit_queue.empty():
-                try:
-                    self.hit_queue.get_nowait()
-                    self.hit_queue.task_done()
-                except queue.Empty:
-                    break
+            self.accepting_hits = True
+            self._reset_frame_state(clear_image=clear_image, clear_queue=True)
 
     def finish_frame(self):
         with self.data_lock:
-            self.buffer_flat[~self.touched_flat] = 0
+            # Preserve untouched pixels from the rolling preview instead of zeroing them at frame end.
             self.previous_buffer_flat[:] = self.buffer_flat
             self._frame_complete = True
+
+    def queue_frame_start(self, clear_image=False):
+        self.hit_queue.put({
+            "kind": "start_frame",
+            "clear_image": bool(clear_image),
+        })
+
+    def queue_frame_finish(self):
+        self.hit_queue.put({
+            "kind": "finish_frame",
+        })
 
     def _compose_rolling_preview(self):
         current = self.buffer_flat.reshape((self.ny, self.scan_Nx_incl_flyb))
         if self._frame_complete:
             return current.copy()
         previous = self.previous_buffer_flat.reshape((self.ny, self.scan_Nx_incl_flyb)).copy()
-        touched = self.touched_flat.reshape((self.ny, self.scan_Nx_incl_flyb))
-        previous[touched] = current[touched]
+        covered = self.covered_flat.reshape((self.ny, self.scan_Nx_incl_flyb))
+        previous[covered] = current[covered]
         return previous
 
+    def _time_to_flat_index(self, toa_value):
+        t_rel = float(toa_value) - float(self.shutter_start)
+        if t_rel < 0:
+            return None
+        row = int(t_rel // float(self.dt_line))
+        if row < 0 or row >= int(self.ny):
+            return None
+        t_in_line = t_rel % float(self.dt_line)
+        if t_in_line < float(self.dt_flyback):
+            col = 0
+        else:
+            col = 1 + int((t_in_line - float(self.dt_flyback)) // float(self.dt_pixel))
+        if col < 0 or col >= int(self.scan_Nx_incl_flyb):
+            return None
+        return row * int(self.scan_Nx_incl_flyb) + col
+
+    def _clear_chunk_covered_area(self, hits):
+        if len(hits) == 0:
+            return
+        start_index = self._time_to_flat_index(np.min(hits["toa"]))
+        end_index = self._time_to_flat_index(np.max(hits["toa"]))
+        if start_index is None or end_index is None:
+            return
+        if end_index < start_index:
+            start_index, end_index = end_index, start_index
+        self.buffer_flat[start_index:end_index + 1] = 0
+        self.covered_flat[start_index:end_index + 1] = True
+
     def add_chunk(self, acq_data, metadata=None):
+        if not self.accepting_hits:
+            return
         hits = self._normalize_hits(acq_data)
         if len(hits) > 0:
-            self.hit_queue.put((hits, metadata))
+            item = {
+                "kind": "hits",
+                "hits": hits,
+                "metadata": metadata,
+            }
+            with self.data_lock:
+                self.pending_hits += len(hits)
+            self.hit_queue.put(item)
+
+    def get_pending_hits(self):
+        with self.data_lock:
+            return int(self.pending_hits)
 
     def _notify_frame_callback(self):
         if not callable(self.frame_callback):
@@ -337,35 +439,53 @@ class BFPreviewStreamProcessor:
             except queue.Empty:
                 continue
 
-            hits, metadata = item
             try:
-                with self.data_lock:
-                    self.raw_hits_list.append(hits.copy())
-                    if metadata is not None and "shutterStart" in metadata:
-                        self.set_shutter_start(metadata["shutterStart"])
+                kind = item.get("kind", "hits")
+                if kind == "start_frame":
+                    with self.data_lock:
+                        self._reset_frame_state(
+                            clear_image=bool(item.get("clear_image", False)),
+                            clear_queue=False,
+                        )
+                    self._notify_frame_callback()
+                elif kind == "finish_frame":
+                    with self.data_lock:
+                        self.finish_frame()
+                    self._notify_frame_callback()
+                elif kind == "stop":
+                    break
+                else:
+                    hits = item["hits"]
+                    metadata = item.get("metadata")
+                    with self.data_lock:
+                        self.raw_hits_list.append(hits.copy())
+                        if metadata is not None and "shutterStart" in metadata:
+                            self.set_shutter_start(metadata["shutterStart"])
+                        self._clear_chunk_covered_area(hits)
 
-                    valid_hits = accumulate_hits_vectorized(
-                        hits["toa"],
-                        hits["address"],
-                        self.shutter_start,
-                        self.dt_line,
-                        self.dt_flyback,
-                        self.dt_pixel,
-                        self.scan_Nx_incl_flyb,
-                        self.ny,
-                        self.mask,
-                        self.buffer_flat,
-                        self.touched_flat,
-                    )
-                    self.processed_hits += valid_hits
-                    self.chunks_received += 1
-                    print(
-                        "BFPreviewStreamProcessor: "
-                        f"chunk_hits={len(hits)}, "
-                        f"chunks_received={self.chunks_received}, "
-                        f"processed_hits={self.processed_hits}"
-                    )
-                self._notify_frame_callback()
+                        valid_hits = accumulate_hits_vectorized(
+                            hits["toa"],
+                            hits["address"],
+                            self.shutter_start,
+                            self.dt_line,
+                            self.dt_flyback,
+                            self.dt_pixel,
+                            self.scan_Nx_incl_flyb,
+                            self.ny,
+                            self.mask,
+                            self.buffer_flat,
+                            self.touched_flat,
+                        )
+                        self.processed_hits += valid_hits
+                        self.chunks_received += 1
+                        print(
+                            "BFPreviewStreamProcessor: "
+                            f"chunk_hits={len(hits)}, "
+                            f"chunks_received={self.chunks_received}, "
+                            f"processed_hits={self.processed_hits}"
+                        )
+                        self.pending_hits = max(0, self.pending_hits - len(hits))
+                    self._notify_frame_callback()
             except Exception:
                 logger.exception("ERROR in BFPreviewStreamProcessor worker.")
             finally:
@@ -393,5 +513,16 @@ class BFPreviewStreamProcessor:
             "processed_hits": self.processed_hits,
         }
 
+    def quiesce(self):
+        with self.data_lock:
+            self.accepting_hits = False
+            self.frame_callback = None
+            self.shutter_sync_callback = None
+
     def stop(self):
+        self.quiesce()
         self.is_running = False
+        try:
+            self.hit_queue.put_nowait({"kind": "stop"})
+        except Exception:
+            pass

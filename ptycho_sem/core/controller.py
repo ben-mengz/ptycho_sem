@@ -21,7 +21,7 @@ class SEMController:
     Orchestrates ScanGenerator and Detectors.
     """
     def __init__(self, daq_driver: DAQDriver = None, detector: BaseDetector = None):
-        self.daq = daq_driver or DAQDriver("Dev1")
+        self.daq = daq_driver or DAQDriver("Dev2")
         self.is_simulator = detector is None
         self.detector = detector or SimulatedTPX3Detector()
         self.is_running = False
@@ -42,6 +42,14 @@ class SEMController:
         self._raw_epix_hits = []
         self._hits_dtype = np.dtype([("address", "<u4"), ("tot", "<u4"), ("toa", "<u8")])
         self.sem_api: Optional[ZeissSEMAPI] = None
+        self._external_scan_active = False
+        self._epix_callback_lock = threading.Lock()
+        self._epix_callbacks_idle = threading.Event()
+        self._epix_callbacks_idle.set()
+        self._epix_active_callbacks = 0
+        self._epix_last_callback_time = time.monotonic()
+        self._epix_callback_seen = False
+        self._epix_stopping = False
         defaults = self._default_hw_params()
         self.hardware_params = {
             'SEM_ext_Vy0_scale': defaults['ext_vy_scale'],
@@ -60,12 +68,38 @@ class SEMController:
             'scan_sem_pixel_size_y': 1e-9
         }
 
+    def _reset_epix_callback_tracking(self):
+        with self._epix_callback_lock:
+            self._epix_active_callbacks = 0
+            self._epix_last_callback_time = time.monotonic()
+            self._epix_callback_seen = False
+            self._epix_stopping = False
+            self._epix_callbacks_idle.set()
+
+    def _wait_for_epix_callbacks(self, flush_timeout: float = 1.0, idle_window: float = 0.1) -> bool:
+        flush_start = time.monotonic()
+        deadline = time.monotonic() + max(0.0, float(flush_timeout))
+        idle_window = max(0.0, float(idle_window))
+
+        while time.monotonic() < deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            self._epix_callbacks_idle.wait(timeout=min(0.01, remaining))
+            with self._epix_callback_lock:
+                callbacks_done = self._epix_active_callbacks == 0
+                last_activity_time = max(flush_start, self._epix_last_callback_time)
+            if callbacks_done and (time.monotonic() - last_activity_time) >= idle_window:
+                return True
+            time.sleep(0.01)
+
+        logger.warning("Timed out waiting for trailing legacy TPX3 callbacks to flush before processing 4D-STEM.")
+        return False
+
     def _default_hw_params(self):
         return {
-            'ao_channels': "Dev1/ao0:1",
-            'co_chan': "Dev1/ctr0",
-            'co_term': "/Dev1/PFI12",
-            'ref_clk_src': "/Dev1/PFI0",
+            'ao_channels': "Dev2/ao0:1",
+            'co_chan': "Dev2/ctr0",
+            'co_term': "/Dev2/PFI12",
+            'ref_clk_src': "/Dev2/PFI0",
             'ref_clk_rate': 20_000_000,
             'co_output_buf_size': 1_000_000,
             'ext_max_v_x': 10.0,
@@ -115,37 +149,76 @@ class SEMController:
                 normalized["toa"][i] = getattr(hit, "toa", 0)
         return normalized
 
-    def _get_sem_param(self, name, default):
+    def _get_sem_param(self, name, default=None):
+        if self.sem_api and hasattr(self.sem_api, "get"):
+            return self.sem_api.get(name, default)
         if self.sem_api and getattr(self.sem_api, "api", None):
             try:
                 ret = self.sem_api.api.Get(name)
                 if ret[0] == 0:
                     return ret[1]
             except Exception:
-                pass
-        if self.sem_api:
-            return self.sem_api.get(name, default)
+                logger.debug("Direct SmartSEM Get failed for %s.", name, exc_info=True)
         return default
 
     def _set_sem_param(self, name, value):
+        if self.sem_api and hasattr(self.sem_api, "set"):
+            if name == "AP_WD":
+                value = float(value) * 1000.0
+            return self.sem_api.set(name, value)
         if self.sem_api and getattr(self.sem_api, "api", None):
             try:
-                self.sem_api.api.Set(name, value)
-                return
+                if name == "AP_WD":
+                    value = str(float(value) * 1000.0)
+                ret = self.sem_api.api.Set(name, str(value))
+                if isinstance(ret, tuple):
+                    return ret[0] == 0
+                if isinstance(ret, int):
+                    return ret == 0
+                return bool(ret) if ret is not None else True
             except Exception:
-                pass
-        if self.sem_api:
-            self.sem_api.set(name, value)
+                logger.debug("Direct SmartSEM Set failed for %s.", name, exc_info=True)
+        return False
+
+    def _apply_sem_defocus(self, defocus: float) -> float | None:
+        """Apply a temporary defocus by shifting WD and return the original WD for later restore."""
+        if not self.sem_api:
+            logger.warning("SEM defocus was requested, but no live sem_api is attached to the controller.")
+            return None
+        original_wd = self._get_sem_param("AP_WD",0.01)
+        target_wd = float(original_wd) + float(defocus)
+        ok = self._set_sem_param("AP_WD", target_wd)
+        applied_wd = self._get_sem_param("AP_WD", target_wd)
+        logger.info(
+            "SEM WD defocus request: original=%.6e m, defocus=%.6e m, target=%.6e m, readback=%.6e m, ok=%s",
+            float(original_wd), float(defocus), target_wd, float(applied_wd), ok,
+        )
+        return float(original_wd)
+
+    def _restore_sem_wd(self, original_wd: float | None) -> None:
+        """Restore the SEM WD after a temporary defocus scan."""
+        if original_wd is None or not self.sem_api:
+            return
+        try:
+            ok = self._set_sem_param("AP_WD", original_wd)
+            restored_wd = self._get_sem_param("AP_WD", original_wd)
+            logger.info(
+                "SEM WD restore request: target=%.6e m, readback=%.6e m, ok=%s",
+                float(original_wd), float(restored_wd), ok,
+            )
+        except Exception:
+            logger.exception("Failed to restore SEM working distance after acquisition.")
 
     def _execute_sem_command(self, command):
+        if self.sem_api and hasattr(self.sem_api, "execute"):
+            self.sem_api.execute(command)
+            return
         if self.sem_api and getattr(self.sem_api, "api", None):
             try:
                 self.sem_api.api.Execute(command)
                 return
             except Exception:
-                pass
-        if self.sem_api:
-            self.sem_api.execute(command)
+                logger.debug("Direct SmartSEM Execute failed for %s.", command, exc_info=True)
 
     def _update_shutter_start(self, shutter_start):
         self.scan_state['shutterStart'] = float(shutter_start)
@@ -257,15 +330,52 @@ class SEMController:
         return pulses
 
     def get_sem_state(self):
-        """Mock hardware state for UI. Should be connected to Zeiss API in production."""
-        return {
-            "accelerate_voltage_kev": 15.0,
-            "probe_current": 50.0,
+        """Return SEM state for the UI, preferring live SEM API values when available."""
+        state = {
+            "accelerate_voltage_kev": 30,
+            "probe_current": 60.0,
+            "camera_threshold": 7.5,
+            "convergence_angle": 10.0,
+            "pixel_size_detector_mrad": 0.618812,
             "wd": 0.008,
-            "defocus_A": 0.0,
+            "defocus_A": None,
             "astigmatism_x": 0.0,
             "astigmatism_y":0.0
         }
+        if not self.sem_api:
+            return state
+
+        state["pixel_size_detector_mrad"] = 0.618812
+
+        try:
+            ht = self.sem_api.get("AP_ACTUALKV", None)
+            if ht is not None:
+                ht = float(ht)
+                ht_kev = ht / 1000.0 if abs(ht) > 1000.0 else ht
+                if ht_kev > 0.0:
+                    state["accelerate_voltage_kev"] = ht_kev
+                    state["camera_threshold"] = ht_kev / 2.0
+        except Exception:
+            pass
+
+        try:
+            wd = self.sem_api.get("AP_WD", None)
+            if wd is not None:
+                state["wd"] = float(wd)
+        except Exception:
+            pass
+
+        try:
+            iprobe = self.sem_api.get("AP_IPROBE", None)
+            if iprobe is not None:
+                state["probe_current"] = float(iprobe) * 1e12
+        except Exception:
+            pass
+
+        # Refresh threshold from the current accelerating voltage when SEM state is requested.
+        state["camera_threshold"] = float(state["accelerate_voltage_kev"]) / 2.0
+
+        return state
 
     def get_scanning_params(self, step_x=1.0, step_y=1.0):
         """Return scan calibration parameters; prefer live SEM hardware values when connected."""
@@ -278,28 +388,34 @@ class SEMController:
             except Exception:
                 return float(default)
 
-        base_pixel_size = self.scan_state.get('scan_sem_pixel_size_x', 1e-9)
+        base_pixel_size = None
         width = 1024
         height = 768
         mag = None
         wd = self.get_sem_state().get("wd")
 
-        source = "cached/default"
-        if self.sem_api:
-            hw_px = self.sem_api.get("AP_PIXEL_SIZE", base_pixel_size)
-            base_pixel_size = _as_float(hw_px, base_pixel_size)
-            width = int(_as_float(self.sem_api.get("AP_WIDTH", width), width))
-            height = int(_as_float(self.sem_api.get("AP_HEIGHT", height), height))
-            mag_val = self.sem_api.get("AP_MAG", None)
-            mag = _as_float(mag_val, mag_val) if mag_val is not None else None
-            wd = _as_float(self.sem_api.get("AP_WD", wd), wd if wd is not None else 0.0)
-            source = "hardware"
-            # Keep latest hardware calibration in controller state for downstream consumers.
-            self.scan_state['scan_sem_pixel_size_x'] = base_pixel_size
-            self.scan_state['scan_sem_pixel_size_y'] = base_pixel_size
+        if not self.sem_api:
+            return None
 
+        hw_px = self.sem_api.get("AP_PIXEL_SIZE", None)
+        try:
+            base_pixel_size = float(hw_px)
+        except Exception:
+            return None
+
+        width = int(_as_float(self.sem_api.get("AP_WIDTH", width), width))
+        height = int(_as_float(self.sem_api.get("AP_HEIGHT", height), height))
+        mag_val = self.sem_api.get("AP_MAG", None)
+        mag = _as_float(mag_val, mag_val) if mag_val is not None else None
+        wd = _as_float(self.sem_api.get("AP_WD", wd), wd if wd is not None else 0.0)
+        source = "hardware"
         pixel_size_x = base_pixel_size * step_x
         pixel_size_y = base_pixel_size * step_y
+        # Persist the effective scan calibration that the UI and preview use after BF step scaling.
+        self.scan_state['scan_sem_pixel_size_x'] = pixel_size_x
+        self.scan_state['scan_sem_pixel_size_y'] = pixel_size_y
+        self.scan_state['scan_sem_base_pixel_size_x'] = base_pixel_size
+        self.scan_state['scan_sem_base_pixel_size_y'] = base_pixel_size
         return {
             "pixel_size": (pixel_size_x + pixel_size_y) / 2.0,
             "pixel_size_x": pixel_size_x,
@@ -338,19 +454,25 @@ class SEMController:
         """Match legacy Zeiss external-scan arming sequence when SEM API is available."""
         if not self.sem_api:
             return
+        if self._external_scan_active:
+            return
         self._set_sem_param("DP_BEAM_BLANKED", "Yes")
         self._set_sem_param("DP_EXT_SCAN_CONTROL", "On")
         self._set_sem_param("DP_EXT_SCAN_SELECT", "Ext 1")
         self._execute_sem_command("CMD_UNFREEZE_ALL")
         self._set_sem_param("DP_BEAM_BLANKED", "No")
+        self._external_scan_active = True
 
     def _finish_external_scan(self, keep_alive: bool = False):
         """Match legacy Zeiss external-scan stop sequence when SEM API is available."""
         if not self.sem_api or keep_alive:
             return
+        if not self._external_scan_active:
+            return
         self._set_sem_param("DP_BEAM_BLANKED", "Yes")
         self._set_sem_param("DP_EXT_SCAN_CONTROL", "Off")
         self._execute_sem_command("CMD_FREEZE_ALL")
+        self._external_scan_active = False
 
     def acquire_SE2(self, config: ScanConfig = None, hw_params: dict = None):
         """Alias for plugin compatibility."""
@@ -438,7 +560,7 @@ class SEMController:
                 'ny': config.ny,
                 'nx': config.nx,
                 'clock_src': hw_params['co_term'],
-                'ai_channels': hw_params.get('ai_channels', "Dev1/ai0:1"),
+                'ai_channels': hw_params.get('ai_channels', "Dev2/ai0:1"),
                 'dwell_time': config.dwell_time,
                 'flyback_duration': config.flyback_duration,
                 'flyback_nx': config.flyback_nx,
@@ -587,8 +709,8 @@ class SEMController:
         defocus=0.0,
         ny=64,
         nx=64,
-        ky=64,
-        kx=64,
+        ky=256,
+        kx=256,
         step_y=1.0,
         step_x=1.0,
         start_y=0.0,
@@ -596,18 +718,42 @@ class SEMController:
         dwell_time=20e-6,
         **kwargs,
     ):
-        """Acquire a 4D-STEM data cube using the legacy hardware path."""
+        """Acquire a 4D-STEM data cube through the detector-based TPX3 path."""
         self.save_raw_data = True
-        if self.is_simulator:
-            config = ScanConfig(
-                ny=int(ny),
-                nx=int(nx),
-                step_y=float(step_y),
-                step_x=float(step_x),
-                start_y=float(start_y),
-                start_x=float(start_x),
-                dwell_time=float(dwell_time),
-            )
+        config = ScanConfig(
+            ny=int(ny),
+            nx=int(nx),
+            step_y=float(step_y),
+            step_x=float(step_x),
+            start_y=float(start_y),
+            start_x=float(start_x),
+            dwell_time=float(dwell_time),
+        )
+
+        try:
+            from ..drivers.tpx3 import _ADVS_AVAILABLE
+        except Exception:
+            _ADVS_AVAILABLE = False
+
+        if getattr(self.detector, "produces_tpx3_hits", False):
+            if isinstance(self.detector, TPX3Detector) and not _ADVS_AVAILABLE and not self.is_simulator:
+                logger.warning("TPX3 SDK is unavailable; using simulated 4D-STEM acquisition fallback.")
+                return self._simulate_4d_stem_fallback(
+                    defocus=defocus,
+                    ny=ny,
+                    nx=nx,
+                    ky=kwargs.get("detector_y", ky),
+                    kx=kwargs.get("detector_x", kx),
+                    step_y=step_y,
+                    step_x=step_x,
+                    start_y=start_y,
+                    start_x=start_x,
+                    dwell_time=dwell_time,
+                    mean_hits_per_pattern=kwargs.get("mean_hits_per_pattern"),
+                    max_hits=kwargs.get("max_hits", 2_000_000),
+                    address_mode=kwargs.get("address_mode"),
+                    seed=kwargs.get("seed"),
+                )
             return acquire_4d_stem_from_detector(
                 self,
                 config,
@@ -617,11 +763,6 @@ class SEMController:
                 defocus=float(defocus),
                 xml_path=kwargs.get("xml_path"),
             )
-
-        try:
-            from ..drivers.tpx3 import _ADVS_AVAILABLE
-        except Exception:
-            _ADVS_AVAILABLE = False
 
         if not _ADVS_AVAILABLE:
             logger.warning("TPX3 SDK is unavailable; using simulated 4D-STEM acquisition fallback.")
@@ -666,8 +807,8 @@ class SEMController:
         defocus=0.0,
         ny=64,
         nx=64,
-        ky=64,
-        kx=64,
+        ky=256,
+        kx=256,
         step_y=1.0,
         step_x=1.0,
         start_y=0.0,
@@ -787,17 +928,24 @@ class SEMController:
 
     def stop_epix_streaming(self, clear_raw_hits=True):
         """Legacy name used by earlier BF preview scripts."""
+        with self._epix_callback_lock:
+            self._epix_stopping = True
         if self._stream_processor:
             self._stream_processor.stop()
         if self.bf_preview_processor:
             self.bf_preview_processor.stop()
-            self.bf_preview_processor = None
         if self.sem_api:
             self._set_sem_param("DP_BEAM_BLANKED", "Yes")
             self._set_sem_param("DP_EXT_SCAN_CONTROL", "Off")
             self._execute_sem_command("CMD_FREEZE_ALL")
+            self._external_scan_active = False
         if self.device is not None:
             if self.acq_ch is not None:
+                try:
+                    if hasattr(self.device.acq, "setDataCallback"):
+                        self.device.acq.setDataCallback(self.acq_ch, None)
+                except Exception:
+                    pass
                 try:
                     self.device.acq.abort(self.acq_ch)
                 except Exception:
@@ -806,6 +954,7 @@ class SEMController:
                     self.device.acq.end(self.acq_ch)
                 except Exception:
                     pass
+            self._wait_for_epix_callbacks(flush_timeout=2.0, idle_window=0.1)
             try:
                 for boardId in reversed(self.boardIds):
                     self.device.board.powerOff(boardId)
@@ -828,15 +977,71 @@ class SEMController:
             self._fallback_stream_detector.stop()
         except Exception:
             pass
+        if self._stream_processor:
+            try:
+                self._stream_processor.hit_queue.join()
+            except Exception:
+                pass
+        if self.bf_preview_processor:
+            try:
+                self.bf_preview_processor.hit_queue.join()
+            except Exception:
+                pass
+            self.bf_preview_processor = None
+        self._stream_processor = None
         self.device = None
         self.boardIds = []
         self.acq_ch = None
         if clear_raw_hits:
             self._raw_epix_hits = []
         self.is_running = False
+        self._reset_epix_callback_tracking()
+
+    def request_stop_epix_streaming(self):
+        """Abort the current TPX3 scan without tearing down shared controller state."""
+        with self._epix_callback_lock:
+            self._epix_stopping = True
+
+        if self._stream_processor:
+            try:
+                self._stream_processor.quiesce()
+            except Exception:
+                pass
+        if self.bf_preview_processor:
+            try:
+                self.bf_preview_processor.quiesce()
+            except Exception:
+                pass
+
+        if self.device is not None and self.acq_ch is not None:
+            try:
+                if hasattr(self.device.acq, "setDataCallback"):
+                    self.device.acq.setDataCallback(self.acq_ch, None)
+            except Exception:
+                pass
+            try:
+                self.device.acq.abort(self.acq_ch)
+            except Exception:
+                pass
+            try:
+                self.device.acq.end(self.acq_ch)
+            except Exception:
+                pass
+
+        if isinstance(self.detector, TPX3Detector):
+            try:
+                self.detector.finish_acquisition(flush_timeout=0.5, idle_window=0.05)
+            except Exception:
+                pass
+
+        try:
+            self.daq.stop_all()
+        except Exception:
+            pass
 
     def acquire_data(self, defocus=0, ny=500, nx=500, step_y=1, step_x=1, start_x=None, start_y=None, dwell_time=20e-6, use_epix=False, shutterStart=0, thresholdVal=3.5, **kwargs):
         """Legacy hardware acquisition path used by the old BF preview flow."""
+        original_wd = None
         if self.device is None:
             if self.sem_api:
                 self._set_sem_param("DP_BEAM_BLANKED", "Yes")
@@ -859,77 +1064,88 @@ class SEMController:
 
             if use_epix:
                 self.set_up_epix(shutterStart, thresholdVal, xml_path=kwargs.get("xml_path"))
-
-            wd = self._get_sem_param("AP_WD", 0.01)
-            self._set_sem_param("AP_WD", wd + defocus)
-            logger.info("SEM WD configured with %sm defocus.", defocus)
         else:
             ss = self.scan_state
 
+        if self.sem_api:
+            print(0)
+            original_wd = self._apply_sem_defocus(float(defocus))
+            print(1)
+            print(defocus)
         try:
-            import nidaqmx
-            from nidaqmx.constants import AcquisitionType, Edge, Level
-            from nidaqmx.types import CtrTime
-        except ImportError:
-            nidaqmx = None
+            try:
+                import nidaqmx
+                from nidaqmx.constants import AcquisitionType, Edge, Level
+                from nidaqmx.types import CtrTime
+            except ImportError:
+                nidaqmx = None
 
-        if nidaqmx is None:
-            if use_epix and hasattr(self, 'dataFunc') and self.dataFunc:
-                dtype_hits = np.dtype([('address', '<u4'), ('tot', '<u4'), ('toa', '<u8')])
-                mock_hits = np.zeros(1000, dtype=dtype_hits)
-                mock_hits['address'] = np.random.randint(0, 256 * 256, 1000)
-                mock_hits['toa'] = (shutterStart + np.linspace(0, 1e7, 1000)).astype(np.uint64)
-                mock_hits['tot'] = np.random.randint(10, 100, 1000)
-                self.dataFunc(mock_hits, {'shutterStart': shutterStart})
-            return None
+            if nidaqmx is None:
+                if use_epix and hasattr(self, 'dataFunc') and self.dataFunc:
+                    dtype_hits = np.dtype([('address', '<u4'), ('tot', '<u4'), ('toa', '<u8')])
+                    mock_hits = np.zeros(1000, dtype=dtype_hits)
+                    mock_hits['address'] = np.random.randint(0, 256 * 256, 1000)
+                    mock_hits['toa'] = (shutterStart + np.linspace(0, 1e7, 1000)).astype(np.uint64)
+                    mock_hits['tot'] = np.random.randint(10, 100, 1000)
+                    self.dataFunc(mock_hits, {'shutterStart': shutterStart})
+                return None
 
-        hp = self.hardware_params
-        with nidaqmx.Task() as co_task, nidaqmx.Task() as ao_task:
-            co_time_data = [CtrTime(pulse[0], pulse[1]) for pulse in ss['list_pulses']]
+            hp = self.hardware_params
+            with nidaqmx.Task() as co_task, nidaqmx.Task() as ao_task:
+                co_time_data = [CtrTime(pulse[0], pulse[1]) for pulse in ss['list_pulses']]
 
-            co_channel = co_task.co_channels.add_co_pulse_chan_time(
-                "Dev1/ctr0",
-                name_to_assign_to_channel="CO_Channel",
-                idle_state=Level.HIGH,
-                initial_delay=0.05,
-            )
-            co_task.timing.cfg_implicit_timing(sample_mode=AcquisitionType.FINITE, samps_per_chan=len(co_time_data))
-            co_task.timing.ref_clk_src = "/Dev1/PFI0"
-            co_task.timing.ref_clk_rate = 20000000
-            co_channel.co_pulse_term = "/Dev1/PFI12"
-            co_task.out_stream.output_buf_size = kwargs.get('co_output_buf_size', 1000000)
-            co_task.write(co_time_data)
+                co_channel = co_task.co_channels.add_co_pulse_chan_time(
+                    "Dev2/ctr0",
+                    name_to_assign_to_channel="CO_Channel",
+                    idle_state=Level.HIGH,
+                    initial_delay=0.05,
+                )
+                co_task.timing.cfg_implicit_timing(sample_mode=AcquisitionType.FINITE, samps_per_chan=len(co_time_data))
+                co_task.timing.ref_clk_src = "/Dev2/PFI0"
+                co_task.timing.ref_clk_rate = 20000000
+                co_channel.co_pulse_term = "/Dev2/PFI12"
+                co_task.out_stream.output_buf_size = kwargs.get('co_output_buf_size', 1000000)
+                co_task.write(co_time_data)
 
-            ao_task.ao_channels.add_ao_voltage_chan(
-                "Dev1/ao0:1",
-                name_to_assign_to_channel="AO_Channel",
-                min_val=-hp['SEM_ext_maxVolt_x'],
-                max_val=hp['SEM_ext_maxVolt_x'],
-            )
-            ao_task.timing.cfg_samp_clk_timing(
-                rate=1 / dwell_time,
-                source="/Dev1/PFI12",
-                active_edge=Edge.FALLING,
-                sample_mode=AcquisitionType.FINITE,
-                samps_per_chan=ss['total_n'],
-            )
-            ao_task.timing.ref_clk_src = "/Dev1/PFI0"
-            ao_task.timing.ref_clk_rate = 20000000
-            ao_task.write(ss['scan_pos_volt'])
+                ao_task.ao_channels.add_ao_voltage_chan(
+                    "Dev2/ao0:1",
+                    name_to_assign_to_channel="AO_Channel",
+                    min_val=-hp['SEM_ext_maxVolt_x'],
+                    max_val=hp['SEM_ext_maxVolt_x'],
+                )
+                ao_task.timing.cfg_samp_clk_timing(
+                    rate=1 / dwell_time,
+                    source="/Dev2/PFI12",
+                    active_edge=Edge.FALLING,
+                    sample_mode=AcquisitionType.FINITE,
+                    samps_per_chan=ss['total_n'],
+                )
+                ao_task.timing.ref_clk_src = "/Dev2/PFI0"
+                ao_task.timing.ref_clk_rate = 20000000
+                ao_task.write(ss['scan_pos_volt'])
 
-            if self.sem_api:
-                self._set_sem_param("DP_BEAM_BLANKED", "No")
-            if use_epix and self.device is not None and self.acq_ch is not None and self.dataFunc:
-                self.device.acq.setDataCallback(self.acq_ch, self.dataFunc)
-                self.device.acq.begin(self.acq_ch)
+                if self.sem_api:
+                    self._set_sem_param("DP_BEAM_BLANKED", "No")
+                if use_epix and self.device is not None and self.acq_ch is not None and self.dataFunc:
+                    self._reset_epix_callback_tracking()
+                    self.device.acq.setDataCallback(self.acq_ch, self.dataFunc)
+                    self.device.acq.begin(self.acq_ch)
 
-            ao_task.start()
-            co_task.start()
-            co_task.wait_until_done(timeout=ss['acq_dur'] + 3)
-            co_task.stop()
-            ao_task.stop()
-            if not kwargs.get("keep_alive", False) and self.sem_api:
-                self._set_sem_param("DP_BEAM_BLANKED", "Yes")
+                ao_task.start()
+                co_task.start()
+                co_task.wait_until_done(timeout=ss['acq_dur'] + 3)
+                co_task.stop()
+                ao_task.stop()
+                if use_epix and self.device is not None and self.acq_ch is not None:
+                    try:
+                        self.device.acq.end(self.acq_ch)
+                    except Exception:
+                        logger.exception("Failed to end legacy TPX3 acquisition cleanly after scan completion.")
+                    self._wait_for_epix_callbacks()
+                if not kwargs.get("keep_alive", False) and self.sem_api:
+                    self._set_sem_param("DP_BEAM_BLANKED", "Yes")
+        finally:
+            self._restore_sem_wd(original_wd)
         return None
 
     def set_up_epix(self, shutterStart, thresholdVal, xml_path=None):
@@ -966,12 +1182,27 @@ class SEMController:
             self._raw_epix_hits = []
 
             def dataFunc(acq_data, metadata):
-                self.acquisition_metadata = metadata
-                normalized_hits = self._normalize_tpx3_hits(acq_data)
-                if self.bf_preview_processor:
-                    self.bf_preview_processor.add_chunk(normalized_hits, metadata)
-                if self.save_raw_data:
-                    self._raw_epix_hits.append(normalized_hits.copy())
+                with self._epix_callback_lock:
+                    if self._epix_stopping:
+                        return
+                    self._epix_active_callbacks += 1
+                    self._epix_callback_seen = True
+                    self._epix_callbacks_idle.clear()
+                try:
+                    if self._epix_stopping:
+                        return
+                    self.acquisition_metadata = metadata
+                    normalized_hits = self._normalize_tpx3_hits(acq_data)
+                    if self.bf_preview_processor and not self.save_raw_data and not self._epix_stopping:
+                        self.bf_preview_processor.add_chunk(normalized_hits, metadata)
+                    if self.save_raw_data and not self._epix_stopping:
+                        self._raw_epix_hits.append(normalized_hits.copy())
+                finally:
+                    with self._epix_callback_lock:
+                        self._epix_active_callbacks = max(0, self._epix_active_callbacks - 1)
+                        self._epix_last_callback_time = time.monotonic()
+                        if self._epix_active_callbacks == 0:
+                            self._epix_callbacks_idle.set()
 
             self.dataFunc = dataFunc
             self.acq_ch = self.device.acq.getChannelIds()[0]
@@ -1005,6 +1236,7 @@ class SEMController:
         """
         if not getattr(self.detector, "produces_tpx3_hits", False):
             raise ValueError("acquire_streaming requires a detector that produces TPX3-style hits.")
+        original_wd = None
 
         print(
             "acquire_streaming: "
@@ -1065,6 +1297,8 @@ class SEMController:
         dur = config.ny * (config.dwell_time * config.nx + config.flyback_duration)
         completed = False
         try:
+            if self.sem_api:
+                original_wd = self._apply_sem_defocus(float(hw_params.get("defocus", 0)))
             self._prepare_external_scan()
             if not active_detector.start(dur, callback_func=stream_processor.add_chunk):
                 raise RuntimeError("TPX3 detector start failed.")
@@ -1074,17 +1308,26 @@ class SEMController:
             completed = True
         finally:
             # 4. Finalize
-            self.daq.stop_all()
-            self.daq.close_all()
-            if keep_alive and completed and isinstance(active_detector, TPX3Detector):
-                try:
-                    active_detector.driver.end_acquisition()
-                except Exception:
-                    logger.exception("Failed to end persistent TPX3 acquisition cleanly.")
-                self._finish_external_scan(keep_alive=True)
-            else:
-                active_detector.stop()
-                self._finish_external_scan(keep_alive=False)
-            self.is_running = False
+            try:
+                self.daq.stop_all()
+                self.daq.close_all()
+                if keep_alive and completed:
+                    if isinstance(active_detector, TPX3Detector):
+                        try:
+                            active_detector.driver.end_acquisition()
+                        except Exception:
+                            logger.exception("Failed to end persistent TPX3 acquisition cleanly.")
+                    else:
+                        try:
+                            active_detector.stop()
+                        except Exception:
+                            logger.exception("Failed to stop non-persistent detector cleanly.")
+                    self._finish_external_scan(keep_alive=True)
+                else:
+                    active_detector.stop()
+                    self._finish_external_scan(keep_alive=False)
+            finally:
+                self._restore_sem_wd(original_wd)
+                self.is_running = False
         
         return True # Result is processed asynchronously in stream_processor

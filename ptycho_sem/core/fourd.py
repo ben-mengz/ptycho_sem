@@ -4,9 +4,53 @@ from __future__ import annotations
 
 import queue
 import threading
+import logging
 import numpy as np
 
-from .scan import ScanConfig, ScanModel
+from .scan import ScanConfig
+
+logger = logging.getLogger(__name__)
+
+try:
+    from numba import njit, prange
+    _NUMBA_AVAILABLE = True
+except ImportError:
+    _NUMBA_AVAILABLE = False
+
+
+if _NUMBA_AVAILABLE:
+    @njit(cache=True, parallel=True)
+    def _accumulate_sorted_hits_by_row_numba(
+        data4d_flat: np.ndarray,
+        row_offsets: np.ndarray,
+        cols_sorted: np.ndarray,
+        addr_sorted: np.ndarray,
+        nx: int,
+        ny: int,
+        ky: int,
+        kx: int,
+    ) -> None:
+        scan_area = nx * ky * kx
+        det_stride = ky * kx
+        for row in prange(ny):
+            start = row_offsets[row]
+            end = row_offsets[row + 1]
+            base = row * scan_area
+            for i in range(start, end):
+                flat_idx = base + cols_sorted[i] * det_stride + addr_sorted[i]
+                data4d_flat[flat_idx] += 1.0
+else:
+    def _accumulate_sorted_hits_by_row_numba(
+        data4d_flat: np.ndarray,
+        row_offsets: np.ndarray,
+        cols_sorted: np.ndarray,
+        addr_sorted: np.ndarray,
+        nx: int,
+        ny: int,
+        ky: int,
+        kx: int,
+    ) -> None:
+        raise RuntimeError("Numba is not available.")
 
 
 def _simulated_pattern_probabilities(iy: int, ix: int, config: ScanConfig, ky: int, kx: int, defocus: float) -> np.ndarray:
@@ -108,49 +152,24 @@ def acquire_4d_stem_from_detector(
     if not getattr(controller.detector, "produces_tpx3_hits", False):
         raise ValueError("4D-STEM acquisition requires a detector that produces TPX3-style hits.")
 
-    model = ScanModel(config)
-    y_pos, x_pos = model.generate_coordinates()
-    hw_params = controller._default_hw_params()
-    volts = model.map_to_voltages(y_pos, x_pos, hw_params)
-    pulses = model.generate_pulses()
-    duration = config.ny * (config.dwell_time * config.nx + config.flyback_duration)
-
     processor = FourDStreamProcessor(config=config, ky=ky, kx=kx)
     worker = threading.Thread(target=processor.run_worker, daemon=True)
     worker.start()
-
-    det_config = {
-        "threshold": threshold,
-        "scan_config": config,
-        "ky": ky,
-        "kx": kx,
-        "defocus": defocus,
-    }
-    if xml_path:
-        det_config["xml_path"] = xml_path
-    if not controller.detector.prepare(det_config):
-        raise RuntimeError("TPX3 detector prepare failed.")
-
-    controller.daq.create_ao_task(hw_params["ao_channels"], 1.0 / config.dwell_time, volts, hw_params["co_term"])
-    controller.daq.create_co_task(hw_params["co_chan"], pulses, hw_params["co_term"])
-
-    controller.is_running = True
     try:
-        if hasattr(controller, "_prepare_external_scan"):
-            controller._prepare_external_scan()
-        if not controller.detector.start(duration, callback_func=processor.add_chunk):
-            raise RuntimeError("TPX3 detector start failed.")
-        controller.daq.start_all()
-        controller.daq.wait_until_done(timeout=duration + 5.0)
-    finally:
-        controller.daq.stop_all()
-        controller.detector.stop()
-        if hasattr(controller, "_finish_external_scan"):
-            controller._finish_external_scan(keep_alive=False)
+        hw_params = controller._default_hw_params()
+        hw_params.update({
+            "threshold": float(threshold),
+            "detector_y": int(ky),
+            "detector_x": int(kx),
+            "defocus": float(defocus),
+        })
+        if xml_path:
+            hw_params["xml_path"] = xml_path
+        controller.acquire_streaming(config, hw_params, processor, keep_alive=False)
         processor.hit_queue.join()
+    finally:
         processor.stop()
         worker.join(timeout=1.0)
-        controller.is_running = False
 
     return processor.get_result()
 
@@ -162,6 +181,7 @@ class FourDStreamProcessor:
         self.config = config
         self.ky = int(ky)
         self.kx = int(kx)
+        self._hits_dtype = np.dtype([("address", "<u4"), ("tot", "<u4"), ("toa", "<u8")])
         self.data4d = np.zeros((config.ny, config.nx, self.ky, self.kx), dtype=np.float32)
         self.hit_queue: queue.Queue = queue.Queue()
         self.metadata: dict = {}
@@ -170,10 +190,45 @@ class FourDStreamProcessor:
         self.processed_chunks = 0
         self.is_running = True
 
+    def _normalize_hits(self, hits):
+        if hits is None:
+            return np.zeros(0, dtype=self._hits_dtype)
+        if isinstance(hits, (bytes, bytearray, memoryview)):
+            return np.frombuffer(hits, dtype=self._hits_dtype)
+        if isinstance(hits, np.ndarray):
+            arr = hits
+        else:
+            try:
+                arr = np.asarray(hits)
+            except Exception:
+                arr = None
+        if arr is not None and getattr(arr.dtype, "names", None):
+            names = {name.lower(): name for name in arr.dtype.names}
+            if "address" in names and "toa" in names:
+                normalized = np.zeros(arr.shape, dtype=self._hits_dtype)
+                normalized["address"] = arr[names["address"]]
+                if "tot" in names:
+                    normalized["tot"] = arr[names["tot"]]
+                normalized["toa"] = arr[names["toa"]]
+                return normalized
+        try:
+            hit_count = len(hits)
+        except Exception:
+            hit_count = 0
+        normalized = np.zeros(hit_count, dtype=self._hits_dtype)
+        for i, hit in enumerate(hits):
+            if isinstance(hit, dict):
+                normalized["address"][i] = hit.get("address", 0)
+                normalized["tot"][i] = hit.get("tot", 0)
+                normalized["toa"][i] = hit.get("toa", 0)
+            else:
+                normalized["address"][i] = getattr(hit, "address", 0)
+                normalized["tot"][i] = getattr(hit, "tot", 0)
+                normalized["toa"][i] = getattr(hit, "toa", 0)
+        return normalized
+
     def add_chunk(self, hits, metadata):
-        hits_copy = None
-        if hits is not None and len(hits):
-            hits_copy = np.array(hits, copy=True)
+        hits_copy = self._normalize_hits(hits)
         metadata_copy = dict(metadata) if metadata else {}
         self.hit_queue.put((hits_copy, metadata_copy))
 
@@ -203,6 +258,14 @@ class FourDStreamProcessor:
                 )
                 self.processed_hits += len(hits)
                 self.processed_chunks += 1
+                print(
+                    "FourDStreamProcessor: "
+                    f"chunk_hits={len(hits)}, "
+                    f"chunks_received={self.processed_chunks}, "
+                    f"processed_hits={self.processed_hits}"
+                )
+            except Exception:
+                logger.exception("ERROR in FourDStreamProcessor worker.")
             finally:
                 self.hit_queue.task_done()
 
@@ -261,7 +324,29 @@ def _accumulate_hits_chunk(
     cols_v = cols[valid]
     addr_v = address[valid].astype(np.int64)
 
-    # Fast chunk accumulation by flattening 4D indices and reducing with bincount.
+    if _NUMBA_AVAILABLE:
+        # Sort by scan row so each Numba worker owns a disjoint output slice.
+        order = np.argsort(rows_v, kind="stable")
+        rows_sorted = rows_v[order].astype(np.int64, copy=False)
+        cols_sorted = cols_v[order].astype(np.int64, copy=False)
+        addr_sorted = addr_v[order].astype(np.int64, copy=False)
+        row_counts = np.bincount(rows_sorted, minlength=int(config.ny)).astype(np.int64, copy=False)
+        row_offsets = np.empty(int(config.ny) + 1, dtype=np.int64)
+        row_offsets[0] = 0
+        np.cumsum(row_counts, out=row_offsets[1:])
+        _accumulate_sorted_hits_by_row_numba(
+            data4d.ravel(),
+            row_offsets,
+            cols_sorted,
+            addr_sorted,
+            int(config.nx),
+            int(config.ny),
+            int(ky),
+            int(kx),
+        )
+        return
+
+    # NumPy fallback: flatten 4D indices and reduce with bincount.
     scan_area = int(config.nx) * int(ky) * int(kx)
     det_stride = int(ky) * int(kx)
     flat_idx = rows_v * scan_area + cols_v * det_stride + addr_v

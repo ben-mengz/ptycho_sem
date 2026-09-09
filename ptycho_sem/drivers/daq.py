@@ -16,7 +16,7 @@ class DAQDriver:
     """
     Handles NI-DAQmx interactions for AO, AI, and CO.
     """
-    def __init__(self, device_name: str = "Dev1"):
+    def __init__(self, device_name: str = "Dev2"):
         self.device_name = device_name
         self._tasks = {}
 

@@ -58,6 +58,7 @@ class TPX3Driver:
         self.device = None
         self.board_ids = []
         self.acq_ch = None
+        self._acquisition_active = False
 
     def _resolve_config_xml_path(self, config_xml_path: str | None) -> Path | None:
         candidates = []
@@ -123,6 +124,7 @@ class TPX3Driver:
             self.device.trigger.setShutterDuration(duration)
             self.device.acq.setDataCallback(self.acq_ch, callback_func)
             self.device.acq.begin(self.acq_ch)
+            self._acquisition_active = True
             return True
         except Exception as e:
             logger.error(f"Failed to start TPX3 acquisition: {e}")
@@ -130,7 +132,7 @@ class TPX3Driver:
 
     def end_acquisition(self):
         """End the current acquisition while keeping the detector handle open."""
-        if not self.device or self.acq_ch is None:
+        if not self.device or self.acq_ch is None or not self._acquisition_active:
             return
         try:
             self.device.acq.abort(self.acq_ch)
@@ -140,6 +142,8 @@ class TPX3Driver:
             self.device.acq.end(self.acq_ch)
         except Exception:
             pass
+        finally:
+            self._acquisition_active = False
 
     def stop_acquisition(self):
         """Stops the detector and cleans up boards."""
@@ -154,6 +158,7 @@ class TPX3Driver:
             self.device = None
             self.board_ids = []
             self.acq_ch = None
+            self._acquisition_active = False
             logger.info("TPX3 Detector finalized.")
         except Exception as e:
             logger.error(f"Error closing TPX3: {e}")

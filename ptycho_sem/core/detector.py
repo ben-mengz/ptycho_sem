@@ -1,6 +1,7 @@
 import abc
 import numpy as np
 import logging
+import threading
 import time
 from ..drivers.daq import DAQDriver
 from ..drivers.tpx3 import TPX3Driver
@@ -59,7 +60,7 @@ class AnalogDetector(BaseDetector):
         else:
             ai_rate = 1.0 / dwell_time
         self.ai_task = self.daq.create_ai_task(
-            channels=config.get('ai_channels', "Dev1/ai0:1"),
+            channels=config.get('ai_channels', "Dev2/ai0:1"),
             num_samples=self.num_samples,
             clock_src=config['clock_src'],
             rate=ai_rate,
@@ -108,6 +109,35 @@ class TPX3Detector(BaseDetector):
         self.driver = tpx3_driver
         self.is_running = False
         self.last_metadata = {}
+        self._callback_lock = threading.Lock()
+        self._callbacks_idle = threading.Event()
+        self._callbacks_idle.set()
+        self._active_callbacks = 0
+        self._last_callback_time = time.monotonic()
+        self._callback_seen = False
+
+    def _reset_callback_tracking(self):
+        with self._callback_lock:
+            self._active_callbacks = 0
+            self._last_callback_time = time.monotonic()
+            self._callback_seen = False
+            self._callbacks_idle.set()
+
+    def _wrap_callback(self, callback_func):
+        def wrapped(hits, metadata):
+            with self._callback_lock:
+                self._active_callbacks += 1
+                self._callback_seen = True
+                self._callbacks_idle.clear()
+            try:
+                callback_func(hits, metadata)
+            finally:
+                with self._callback_lock:
+                    self._active_callbacks = max(0, self._active_callbacks - 1)
+                    self._last_callback_time = time.monotonic()
+                    if self._active_callbacks == 0:
+                        self._callbacks_idle.set()
+        return wrapped
 
     def prepare(self, config: dict):
         """Initializes TPX3 hardware if needed."""
@@ -118,8 +148,40 @@ class TPX3Detector(BaseDetector):
 
     def start(self, duration: float, callback_func):
         """Starts hardware-triggered acquisition with a callback."""
-        self.is_running = self.driver.start_acquisition(duration, callback_func)
+        self._reset_callback_tracking()
+        self.is_running = self.driver.start_acquisition(duration, self._wrap_callback(callback_func))
         return self.is_running
+
+    def finish_acquisition(self, flush_timeout: float = 1.0, idle_window: float = 0.1) -> bool:
+        """End acquisition and wait briefly for trailing SDK callbacks to flush."""
+        if not self.is_running:
+            return True
+
+        flush_start = time.monotonic()
+        try:
+            self.driver.end_acquisition()
+        except Exception:
+            logger.exception("Failed to end TPX3 acquisition cleanly before flush.")
+
+        deadline = time.monotonic() + max(0.0, float(flush_timeout))
+        idle_window = max(0.0, float(idle_window))
+
+        while time.monotonic() < deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            self._callbacks_idle.wait(timeout=min(0.01, remaining))
+            with self._callback_lock:
+                callbacks_done = self._active_callbacks == 0
+                last_activity_time = max(flush_start, self._last_callback_time)
+            if callbacks_done and (time.monotonic() - last_activity_time) >= idle_window:
+                self.is_running = False
+                return True
+            time.sleep(0.01)
+
+        logger.warning(
+            "Timed out waiting for trailing TPX3 callbacks to flush; proceeding with detector shutdown."
+        )
+        self.is_running = False
+        return False
 
     def get_result(self) -> DetectorResult:
         """TPX3 data is usually handled via callback, but we return a handle."""

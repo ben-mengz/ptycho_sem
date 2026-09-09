@@ -7,6 +7,7 @@ import time
 
 from nion.instrumentation import camera_base
 from nion.data import DataAndMetadata
+from nion.data.Calibration import Calibration
 from nion.utils import Geometry
 
 from ..core.controller import SEMController
@@ -74,6 +75,9 @@ class SEMDetectorDevice(camera_base.CameraDevice3):
 
     def get_expected_dimensions_for_frame_parameters(self, frame_parameters: camera_base.CameraFrameParameters) -> typing.Tuple[int, int]:
         return self.get_expected_dimensions(frame_parameters.binning)
+
+    def get_expected_calibration(self, frame_parameters: camera_base.CameraFrameParameters) -> typing.List[Calibration]:
+        return [Calibration(), Calibration()]
 
     def set_frame_parameters(self, frame_parameters: camera_base.CameraFrameParameters) -> None:
         self.__exposure_ms = frame_parameters.exposure_ms
@@ -154,6 +158,8 @@ class BFPreviewDetectorDevice(camera_base.CameraDevice3):
     NionSwift adapter for BF/Masked preview via TPX3 digital streaming.
     Similar to SEMDetectorDevice but uses acquire_streaming.
     """
+    _MAX_UNPROCESSED_HITS = 6_400_000
+
     # (Implementation details for streaming follow similar pattern)
     def __init__(self, camera_id: str, name: str, controller: SEMController):
         self.camera_id = camera_id
@@ -191,14 +197,14 @@ class BFPreviewDetectorDevice(camera_base.CameraDevice3):
         state = getattr(self.controller, "_bf_preview_shared_state", None)
         if state is None:
             state = {
-                "nx": 500,
-                "ny": 500,
-                "step_x": 1.0,
-                "step_y": 1.0,
-                "dwell_time": 20e-6,
-                "threshold": 20.0,
+                "nx": 250,
+                "ny": 175,
+                "step_x": 4.0,
+                "step_y": 4.0,
+                "dwell_time": 10e-6,
+                "threshold": 15.0,
                 "mask_center": (128, 128),
-                "mask_type": "None",
+                "mask_type": "Annular",
                 "mask_radius": 128,
             }
             setattr(self.controller, "_bf_preview_shared_state", state)
@@ -336,6 +342,26 @@ class BFPreviewDetectorDevice(camera_base.CameraDevice3):
     def get_expected_dimensions_for_frame_parameters(self, frame_parameters: camera_base.CameraFrameParameters) -> typing.Tuple[int, int]:
         return self.get_expected_dimensions(frame_parameters.binning)
 
+    def get_expected_calibration(self, frame_parameters: camera_base.CameraFrameParameters) -> typing.List[Calibration]:
+        scan_params = None
+        if hasattr(self.controller, "get_scanning_params"):
+            try:
+                scan_params = self.controller.get_scanning_params(step_x=self.step_x, step_y=self.step_y)
+            except Exception:
+                scan_params = None
+
+        if scan_params is not None:
+            pixel_size_y_m = float(scan_params["pixel_size_y"])
+            pixel_size_x_m = float(scan_params["pixel_size_x"])
+        else:
+            pixel_size_y_m = float(self.controller.scan_state.get("scan_sem_pixel_size_y", 1e-9)) * float(self.step_y)
+            pixel_size_x_m = float(self.controller.scan_state.get("scan_sem_pixel_size_x", 1e-9)) * float(self.step_x)
+
+        return [
+            Calibration(scale=pixel_size_y_m * 1e10, units="A"),
+            Calibration(scale=pixel_size_x_m * 1e10, units="A"),
+        ]
+
     def set_frame_parameters(self, frame_parameters: camera_base.CameraFrameParameters) -> None:
         self.__exposure_ms = frame_parameters.exposure_ms
         self.__binning = frame_parameters.binning
@@ -392,6 +418,13 @@ class BFPreviewDetectorDevice(camera_base.CameraDevice3):
         with self.__frame_lock:
             self._latest_frame = np.array(frame, copy=True)
 
+    def _quiesce_preview_processor(self) -> None:
+        if self.stream_processor:
+            try:
+                self.stream_processor.quiesce()
+            except Exception:
+                logger.exception("Failed to quiesce BF preview stream processor cleanly.")
+
     def start_live(self) -> None:
         if not self.__is_playing:
             self.__live_stop.clear()
@@ -419,9 +452,9 @@ class BFPreviewDetectorDevice(camera_base.CameraDevice3):
                             dwell_time=float(dwell),
                         )
                         hw_params = {
-                            'ao_channels': "Dev1/ao0:1",
-                            'co_chan': "Dev1/ctr0",
-                            'co_term': "/Dev1/PFI12",
+                            'ao_channels': "Dev2/ao0:1",
+                            'co_chan': "Dev2/ctr0",
+                            'co_term': "/Dev2/PFI12",
                             'ext_max_v_x': 10.0,
                             'ext_max_v_y': 7.5,
                             'def_pix_x': 1024,
@@ -438,15 +471,16 @@ class BFPreviewDetectorDevice(camera_base.CameraDevice3):
                             'max_hits': 20_000_000,
                         }
                         if self.stream_processor:
-                            self.stream_processor.reset(clear_image=False)
+                            self.stream_processor.queue_frame_start(clear_image=False)
                         self.controller.acquire_streaming(cfg, hw_params, self.stream_processor, keep_alive=True)
+                        if self.stream_processor:
+                            self.stream_processor.queue_frame_finish()
+                            if self.stream_processor.get_pending_hits() > self._MAX_UNPROCESSED_HITS:
+                                self.stream_processor.hit_queue.join()
                     except Exception:
                         logger.exception("BF preview streaming scan failed.")
                         self.__live_stop.wait(0.5)
                         continue
-                    if self.stream_processor:
-                        self.stream_processor.hit_queue.join()
-                        self.stream_processor.finish_frame()
                     self.__live_stop.wait(max(self.__exposure_ms / 1000.0, 0.01))
 
             self.__acq_thread = threading.Thread(target=scan_loop, daemon=True)
@@ -456,7 +490,13 @@ class BFPreviewDetectorDevice(camera_base.CameraDevice3):
     def stop_live(self) -> None:
         if self.__is_playing:
             self.__live_stop.set()
-            if hasattr(self.controller, "stop_epix_streaming"):
+            self._quiesce_preview_processor()
+            with self.__frame_lock:
+                self._latest_frame = None
+
+            if hasattr(self.controller, "request_stop_epix_streaming"):
+                self.controller.request_stop_epix_streaming()
+            elif hasattr(self.controller, "stop_epix_streaming"):
                 self.controller.stop_epix_streaming()
             else:
                 if hasattr(self.controller, "detector"):
@@ -475,6 +515,8 @@ class BFPreviewDetectorDevice(camera_base.CameraDevice3):
 
             if self.__acq_thread and self.__acq_thread.is_alive():
                 self.__acq_thread.join(timeout=1.0)
+            if hasattr(self.controller, "stop_epix_streaming"):
+                self.controller.stop_epix_streaming()
             if self.stream_processor:
                 self.stream_processor.stop()
             if self.__worker_thread and self.__worker_thread.is_alive():
