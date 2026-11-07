@@ -13,8 +13,8 @@ class ScanConfig:
     step_x: float = 1.0
     start_y: int = 0
     start_x: int = 0
-    flyback_nx: int = 3
-    flyback_strength: float = 50.0
+    flyback_nx: int = 2            # Simple_GUI DEFAULT_FLYBACK_NX
+    flyback_strength: float = 20.0  # Simple_GUI DEFAULT_FLYBACK_STRENGTH
     dwell_time: float = 20e-6
     flyback_duration: float = 10e-6
     pulse_width: float = 1e-7
@@ -35,8 +35,8 @@ class ScanConfig:
         if not hasattr(self, 'step_x'): self.step_x = 1.0
         if not hasattr(self, 'start_y'): self.start_y = 0
         if not hasattr(self, 'start_x'): self.start_x = 0
-        if not hasattr(self, 'flyback_nx'): self.flyback_nx = 3
-        if not hasattr(self, 'flyback_strength'): self.flyback_strength = 50.0
+        if not hasattr(self, 'flyback_nx'): self.flyback_nx = 2
+        if not hasattr(self, 'flyback_strength'): self.flyback_strength = 20.0
         if not hasattr(self, 'dwell_time'): self.dwell_time = 20e-6
         if not hasattr(self, 'flyback_duration'): self.flyback_duration = 10e-6
         if not hasattr(self, 'pulse_width'): self.pulse_width = 1e-7

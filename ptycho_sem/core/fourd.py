@@ -2,11 +2,252 @@
 
 from __future__ import annotations
 
+import os
 import queue
 import threading
+import logging
 import numpy as np
 
-from .scan import ScanConfig, ScanModel
+from .scan import ScanConfig
+from . import gpu
+
+logger = logging.getLogger(__name__)
+
+try:
+    from numba import njit, prange
+    _NUMBA_AVAILABLE = True
+except ImportError:
+    _NUMBA_AVAILABLE = False
+
+
+if _NUMBA_AVAILABLE:
+    @njit(cache=True, parallel=True)
+    def _accumulate_sorted_hits_by_row_numba(
+        data4d_flat: np.ndarray,
+        row_offsets: np.ndarray,
+        cols_sorted: np.ndarray,
+        addr_sorted: np.ndarray,
+        nx: int,
+        ny: int,
+        ky: int,
+        kx: int,
+    ) -> None:
+        scan_area = nx * ky * kx
+        det_stride = ky * kx
+        for row in prange(ny):
+            start = row_offsets[row]
+            end = row_offsets[row + 1]
+            base = row * scan_area
+            for i in range(start, end):
+                flat_idx = base + cols_sorted[i] * det_stride + addr_sorted[i]
+                data4d_flat[flat_idx] += 1.0
+else:
+    def _accumulate_sorted_hits_by_row_numba(
+        data4d_flat: np.ndarray,
+        row_offsets: np.ndarray,
+        cols_sorted: np.ndarray,
+        addr_sorted: np.ndarray,
+        nx: int,
+        ny: int,
+        ky: int,
+        kx: int,
+    ) -> None:
+        raise RuntimeError("Numba is not available.")
+
+
+_BIN4D_SOURCE = gpu.HIT_STRUCT + r"""
+extern "C" __global__ void bin4d(
+    const Hit* hits, long long n, double t_start, double t_line, double t_fb, double t_px,
+    int ny, int nx, int K, int has_flyback, int accept_lo, int accept_hi, int band,
+    int count_behind, float* cube, unsigned long long* stats)
+{
+    // stats[0] = hits on rows already flushed (row < accept_lo, first pass only)
+    // stats[1] = hits on rows past the GPU band, stats[2] = the largest such row
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        Hit h = hits[i];
+        if (h.address >= (unsigned int)K) continue;
+        double t = (double)h.toa - t_start;
+        double r = floor(t / t_line);
+        double tin = t - r * t_line;
+        long long col;
+        if (has_flyback) {
+            if (tin < t_fb) continue;
+            col = (long long)floor((tin - t_fb) / t_px);
+        } else {
+            col = (long long)floor(tin / t_px);
+        }
+        if (r < 0.0 || r >= (double)ny || col < 0 || col >= nx) continue;
+        long long row = (long long)r;
+        if (row < accept_lo) {
+            if (count_behind) atomicAdd(&stats[0], 1ULL);
+            continue;
+        }
+        if (row >= accept_hi) {
+            atomicAdd(&stats[1], 1ULL);
+            atomicMax(&stats[2], (unsigned long long)row);
+            continue;
+        }
+        long long slot = row % band;
+        atomicAdd(&cube[(slot * nx + col) * (long long)K + h.address], 1.0f);
+    }
+}
+"""
+
+
+_copy_pool = None
+
+
+def _parallel_copy(dst, src, min_chunk_bytes=16 * 1024 * 1024):
+    """np.copyto split over threads (numpy releases the GIL while copying)."""
+    global _copy_pool
+    dst = dst.reshape(-1)
+    src = src.reshape(-1)
+    workers = min(8, os.cpu_count() or 1, max(1, dst.nbytes // min_chunk_bytes))
+    if workers <= 1:
+        np.copyto(dst, src)
+        return
+    if _copy_pool is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _copy_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="fourd-copy")
+    bounds = np.linspace(0, dst.size, workers + 1, dtype=np.int64)
+    futures = [_copy_pool.submit(np.copyto, dst[a:b], src[a:b]) for a, b in zip(bounds[:-1], bounds[1:])]
+    for f in futures:
+        f.result()
+
+
+class _GpuCubeBinner:
+    """Bins hits into ``host_cube`` (ny, nx, ky, kx) float32 on the GPU.
+
+    VRAM is limited, so only a band of scan rows lives on the GPU (the whole
+    cube when it fits in gpu.vram_budget_bytes()). Hits arrive in time order,
+    i.e. row by row: when hits for a later row arrive, the oldest rows are
+    copied to ``host_cube`` and their GPU slots reused (ring buffer). The rare
+    late hit for an already copied row is added on the CPU."""
+
+    def __init__(self, host_cube, config, ky, kx):
+        cp = gpu.get_cupy()
+        if cp is None:
+            raise RuntimeError("no GPU")
+        self.cp = cp
+        self.host = host_cube
+        self.config = config
+        self.ny, self.nx = int(config.ny), int(config.nx)
+        self.K = int(ky) * int(kx)
+        self.ky, self.kx = int(ky), int(kx)
+        row_bytes = self.nx * self.K * 4
+        scratch = 64 * 1024 * 1024          # hit upload buffers
+        band = (gpu.vram_budget_bytes() - scratch) // row_bytes
+        if band < 1:
+            raise RuntimeError(f"not enough free VRAM for one scan row ({row_bytes / 2**20:.0f} MB)")
+        self.band = int(min(band, self.ny))
+        self.cube = cp.zeros((self.band, self.nx, self.K), dtype=cp.float32)
+        self.stats = cp.zeros(3, dtype=cp.uint64)
+        self.row0 = 0                       # first row held on the GPU
+        self.flushed = False
+        dt = 1.5625e-9
+        self.t_line = (config.flyback_duration + config.dwell_time * config.nx) / dt
+        # Rows older than the newest hit by this many rows are copied to the
+        # host during the scan (>= 5 ms behind, for slightly out-of-order hits).
+        self.lag_rows = max(2, int(np.ceil(5e-3 / (self.t_line * dt))))
+        self.kernel = gpu.kernel("bin4d", _BIN4D_SOURCE)
+        self.kernel.compile()               # now, not on the first chunk of the scan
+        logger.info("4D-STEM GPU binning: %d of %d scan rows in VRAM (%.2f GB).",
+                    self.band, self.ny, self.cube.nbytes / 2**30)
+
+    def _run(self, hits_gpu, n, shutter_start, accept_lo, accept_hi, count_behind):
+        cp = self.cp
+        c = self.config
+        dt = 1.5625e-9
+        t_px = c.dwell_time / dt
+        t_fb = c.flyback_duration / dt
+        t_line = t_fb + t_px * c.nx
+        self.stats.fill(0)
+        grid, block = gpu.launch_config(n)
+        self.kernel(grid, block, (
+            hits_gpu, cp.int64(n), cp.float64(shutter_start), cp.float64(t_line),
+            cp.float64(t_fb), cp.float64(t_px), cp.int32(self.ny), cp.int32(self.nx),
+            cp.int32(self.K), cp.int32(1 if c.flyback_nx > 0 else 0),
+            cp.int32(accept_lo), cp.int32(accept_hi), cp.int32(self.band),
+            cp.int32(1 if count_behind else 0), self.cube, self.stats))
+        behind, ahead, max_row = (int(v) for v in self.stats.get())
+        return behind, ahead, max_row
+
+    STAGING_BYTES = 256 * 1024 * 1024
+
+    def _flush_rows(self, start, stop):
+        """Copy rows [start, stop) GPU -> host and clear their slots. Goes
+        through a pinned staging buffer (full PCIe speed), then several threads
+        copy into the host cube: writing a fresh multi-GB array is limited by
+        first-touch page faults, which parallelise across threads."""
+        if stop <= start:
+            return
+        row_elems = self.nx * self.K
+        if getattr(self, "_staging", None) is None:
+            rows = max(1, min(self.band, self.STAGING_BYTES // (row_elems * 4)))
+            import cupyx
+            self._staging = cupyx.empty_pinned((rows, row_elems), dtype=np.float32)
+        staging = self._staging
+        host = self.host.reshape(self.ny, row_elems)
+        row = start
+        while row < stop:
+            slot = row % self.band
+            count = min(stop - row, self.band - slot, staging.shape[0])
+            segment = self.cube[slot:slot + count]
+            segment.reshape(count, row_elems).get(out=staging[:count])
+            segment.fill(0)
+            _parallel_copy(host[row:row + count], staging[:count])
+            row += count
+
+    MAX_UPLOAD_HITS = 4_000_000             # 64 MB per upload (part of the scratch reserve)
+
+    def add(self, hits, shutter_start):
+        for i in range(0, len(hits), self.MAX_UPLOAD_HITS):
+            self._add(hits[i:i + self.MAX_UPLOAD_HITS], shutter_start)
+
+    def _add(self, hits, shutter_start):
+        n = len(hits)
+        if n == 0:
+            return
+        if hits.dtype.itemsize != 16:
+            raise ValueError(f"unexpected hit record layout {hits.dtype}")
+        hits = np.ascontiguousarray(hits)
+        hits_gpu = self.cp.asarray(hits.view(np.uint8))
+        hi = self.row0 + self.band
+        behind, ahead, max_row = self._run(hits_gpu, n, shutter_start, self.row0, hi, True)
+        if behind:
+            # Late hits for rows already on the host: add them there.
+            _accumulate_hits_chunk(self.host, hits, self.config, self.ky, self.kx,
+                                   shutter_start, row_range=(0, self.row0))
+        while ahead:
+            # Move the band forward (at most one band per step, so no row is
+            # skipped) and bin the hits that were past it.
+            new_row0 = min(max_row - self.band + 1, self.row0 + self.band)
+            self._flush_rows(self.row0, new_row0)
+            old_hi = hi
+            self.row0 = new_row0
+            hi = self.row0 + self.band
+            _behind, ahead, max_row = self._run(hits_gpu, n, shutter_start, old_hi, hi, False)
+
+        # Copy rows the scan has finished to the host while it goes on, so
+        # little is left to copy when it ends.
+        t_newest = float(np.max(hits["toa"])) - float(shutter_start)
+        done = min(int(t_newest // self.t_line) - self.lag_rows, self.ny)
+        if done > self.row0:
+            self._flush_rows(self.row0, min(done, self.row0 + self.band))
+            self.row0 = done
+
+    def finish(self):
+        if not self.flushed:
+            try:
+                self._flush_rows(self.row0, min(self.row0 + self.band, self.ny))
+                self.flushed = True
+            finally:
+                # Hand the VRAM back (also to other processes) and drop the staging buffer.
+                self.cube = None
+                self._staging = None
+                self.cp.get_default_memory_pool().free_all_blocks()
+                self.cp.get_default_pinned_memory_pool().free_all_blocks()
 
 
 def _simulated_pattern_probabilities(iy: int, ix: int, config: ScanConfig, ky: int, kx: int, defocus: float) -> np.ndarray:
@@ -108,49 +349,24 @@ def acquire_4d_stem_from_detector(
     if not getattr(controller.detector, "produces_tpx3_hits", False):
         raise ValueError("4D-STEM acquisition requires a detector that produces TPX3-style hits.")
 
-    model = ScanModel(config)
-    y_pos, x_pos = model.generate_coordinates()
-    hw_params = controller._default_hw_params()
-    volts = model.map_to_voltages(y_pos, x_pos, hw_params)
-    pulses = model.generate_pulses()
-    duration = config.ny * (config.dwell_time * config.nx + config.flyback_duration)
-
     processor = FourDStreamProcessor(config=config, ky=ky, kx=kx)
     worker = threading.Thread(target=processor.run_worker, daemon=True)
     worker.start()
-
-    det_config = {
-        "threshold": threshold,
-        "scan_config": config,
-        "ky": ky,
-        "kx": kx,
-        "defocus": defocus,
-    }
-    if xml_path:
-        det_config["xml_path"] = xml_path
-    if not controller.detector.prepare(det_config):
-        raise RuntimeError("TPX3 detector prepare failed.")
-
-    controller.daq.create_ao_task(hw_params["ao_channels"], 1.0 / config.dwell_time, volts, hw_params["co_term"])
-    controller.daq.create_co_task(hw_params["co_chan"], pulses, hw_params["co_term"])
-
-    controller.is_running = True
     try:
-        if hasattr(controller, "_prepare_external_scan"):
-            controller._prepare_external_scan()
-        if not controller.detector.start(duration, callback_func=processor.add_chunk):
-            raise RuntimeError("TPX3 detector start failed.")
-        controller.daq.start_all()
-        controller.daq.wait_until_done(timeout=duration + 5.0)
-    finally:
-        controller.daq.stop_all()
-        controller.detector.stop()
-        if hasattr(controller, "_finish_external_scan"):
-            controller._finish_external_scan(keep_alive=False)
+        hw_params = controller._default_hw_params()
+        hw_params.update({
+            "threshold": float(threshold),
+            "detector_y": int(ky),
+            "detector_x": int(kx),
+            "defocus": float(defocus),
+        })
+        if xml_path:
+            hw_params["xml_path"] = xml_path
+        controller.acquire_streaming(config, hw_params, processor, keep_alive=False)
         processor.hit_queue.join()
+    finally:
         processor.stop()
         worker.join(timeout=1.0)
-        controller.is_running = False
 
     return processor.get_result()
 
@@ -162,6 +378,7 @@ class FourDStreamProcessor:
         self.config = config
         self.ky = int(ky)
         self.kx = int(kx)
+        self._hits_dtype = np.dtype([("address", "<u4"), ("tot", "<u4"), ("toa", "<u8")])
         self.data4d = np.zeros((config.ny, config.nx, self.ky, self.kx), dtype=np.float32)
         self.hit_queue: queue.Queue = queue.Queue()
         self.metadata: dict = {}
@@ -169,11 +386,48 @@ class FourDStreamProcessor:
         self.processed_hits = 0
         self.processed_chunks = 0
         self.is_running = True
+        self._result_lock = threading.Lock()
+        self._gpu_binner = _make_gpu_binner(self.data4d, config, self.ky, self.kx)
+
+    def _normalize_hits(self, hits):
+        if hits is None:
+            return np.zeros(0, dtype=self._hits_dtype)
+        if isinstance(hits, (bytes, bytearray, memoryview)):
+            return np.frombuffer(hits, dtype=self._hits_dtype)
+        if isinstance(hits, np.ndarray):
+            arr = hits
+        else:
+            try:
+                arr = np.asarray(hits)
+            except Exception:
+                arr = None
+        if arr is not None and getattr(arr.dtype, "names", None):
+            names = {name.lower(): name for name in arr.dtype.names}
+            if "address" in names and "toa" in names:
+                normalized = np.zeros(arr.shape, dtype=self._hits_dtype)
+                normalized["address"] = arr[names["address"]]
+                if "tot" in names:
+                    normalized["tot"] = arr[names["tot"]]
+                normalized["toa"] = arr[names["toa"]]
+                return normalized
+        try:
+            hit_count = len(hits)
+        except Exception:
+            hit_count = 0
+        normalized = np.zeros(hit_count, dtype=self._hits_dtype)
+        for i, hit in enumerate(hits):
+            if isinstance(hit, dict):
+                normalized["address"][i] = hit.get("address", 0)
+                normalized["tot"][i] = hit.get("tot", 0)
+                normalized["toa"][i] = hit.get("toa", 0)
+            else:
+                normalized["address"][i] = getattr(hit, "address", 0)
+                normalized["tot"][i] = getattr(hit, "tot", 0)
+                normalized["toa"][i] = getattr(hit, "toa", 0)
+        return normalized
 
     def add_chunk(self, hits, metadata):
-        hits_copy = None
-        if hits is not None and len(hits):
-            hits_copy = np.array(hits, copy=True)
+        hits_copy = self._normalize_hits(hits)
         metadata_copy = dict(metadata) if metadata else {}
         self.hit_queue.put((hits_copy, metadata_copy))
 
@@ -193,25 +447,59 @@ class FourDStreamProcessor:
                     continue
                 if self.shutter_start_ticks is None:
                     self.shutter_start_ticks = float(np.min(hits["toa"]))
-                _accumulate_hits_chunk(
-                    self.data4d,
-                    hits,
-                    config=self.config,
-                    ky=self.ky,
-                    kx=self.kx,
-                    shutter_start_ticks=self.shutter_start_ticks,
-                )
+                self._accumulate(hits)
                 self.processed_hits += len(hits)
                 self.processed_chunks += 1
+                logger.debug("FourDStreamProcessor: chunk_hits=%d, chunks_received=%d, processed_hits=%d",
+                             len(hits), self.processed_chunks, self.processed_hits)
+            except Exception:
+                logger.exception("ERROR in FourDStreamProcessor worker.")
             finally:
                 self.hit_queue.task_done()
+
+    def _accumulate(self, hits):
+        binner = self._gpu_binner
+        if binner is not None:
+            try:
+                binner.add(hits, self.shutter_start_ticks)
+                return
+            except Exception:
+                self._gpu_binner = None
+                gpu_rows_end = binner.row0 + binner.band
+                try:
+                    binner.finish()      # keep what the GPU already binned
+                    lost = ""
+                except Exception:
+                    lost = f" Rows {binner.row0}-{gpu_rows_end - 1} held on the GPU are lost."
+                logger.exception("4D-STEM GPU binning failed; continuing on the CPU. This chunk may be "
+                                 "incomplete on the rows that were on the GPU.%s", lost)
+                # Rows the GPU never held: bin this chunk's hits for them on the CPU.
+                _accumulate_hits_chunk(self.data4d, hits, self.config, self.ky, self.kx,
+                                       self.shutter_start_ticks,
+                                       row_range=(gpu_rows_end, self.config.ny))
+                return
+        _accumulate_hits_chunk(self.data4d, hits, config=self.config, ky=self.ky, kx=self.kx,
+                               shutter_start_ticks=self.shutter_start_ticks)
 
     def stop(self):
         self.is_running = False
         self.hit_queue.put(None)
 
     def get_result(self) -> np.ndarray:
+        with self._result_lock:
+            if self._gpu_binner is not None:
+                self._gpu_binner.finish()
         return self.data4d
+
+
+def _make_gpu_binner(host_cube, config, ky, kx):
+    if gpu.get_cupy() is None:
+        return None
+    try:
+        return _GpuCubeBinner(host_cube, config, ky, kx)
+    except Exception as e:
+        logger.warning("4D-STEM binning on the CPU (GPU not usable: %s).", e)
+        return None
 
 
 def _accumulate_hits_chunk(
@@ -221,8 +509,10 @@ def _accumulate_hits_chunk(
     ky: int,
     kx: int,
     shutter_start_ticks: float,
+    row_range: tuple | None = None,
 ) -> None:
-    """Accumulate one TPX3 hit chunk into a preallocated 4D cube."""
+    """Accumulate one TPX3 hit chunk into a preallocated 4D cube
+    (only scan rows in ``row_range`` = [lo, hi) when given)."""
     if hits is None or len(hits) == 0:
         return
 
@@ -254,6 +544,8 @@ def _accumulate_hits_chunk(
 
     det_valid = address < (ky * kx)
     valid = valid & det_valid
+    if row_range is not None:
+        valid &= (rows >= row_range[0]) & (rows < row_range[1])
     if not np.any(valid):
         return
 
@@ -261,7 +553,29 @@ def _accumulate_hits_chunk(
     cols_v = cols[valid]
     addr_v = address[valid].astype(np.int64)
 
-    # Fast chunk accumulation by flattening 4D indices and reducing with bincount.
+    if _NUMBA_AVAILABLE:
+        # Sort by scan row so each Numba worker owns a disjoint output slice.
+        order = np.argsort(rows_v, kind="stable")
+        rows_sorted = rows_v[order].astype(np.int64, copy=False)
+        cols_sorted = cols_v[order].astype(np.int64, copy=False)
+        addr_sorted = addr_v[order].astype(np.int64, copy=False)
+        row_counts = np.bincount(rows_sorted, minlength=int(config.ny)).astype(np.int64, copy=False)
+        row_offsets = np.empty(int(config.ny) + 1, dtype=np.int64)
+        row_offsets[0] = 0
+        np.cumsum(row_counts, out=row_offsets[1:])
+        _accumulate_sorted_hits_by_row_numba(
+            data4d.ravel(),
+            row_offsets,
+            cols_sorted,
+            addr_sorted,
+            int(config.nx),
+            int(config.ny),
+            int(ky),
+            int(kx),
+        )
+        return
+
+    # NumPy fallback: flatten 4D indices and reduce with bincount.
     scan_area = int(config.nx) * int(ky) * int(kx)
     det_stride = int(ky) * int(kx)
     flat_idx = rows_v * scan_area + cols_v * det_stride + addr_v
@@ -280,6 +594,23 @@ def hits_to_4d(
     data4d = np.zeros((config.ny, config.nx, ky, kx), dtype=np.float32)
     if len(hits) == 0:
         return data4d
+    binner = _make_gpu_binner(data4d, config, ky, kx)
+    if binner is not None:
+        try:
+            hits = np.asarray(hits)
+            dtype = np.dtype([("address", "<u4"), ("tot", "<u4"), ("toa", "<u8")])
+            if hits.dtype != dtype:
+                packed = np.zeros(len(hits), dtype=dtype)
+                for name in ("address", "tot", "toa"):
+                    if name in (hits.dtype.names or ()):
+                        packed[name] = hits[name]
+                hits = packed
+            binner.add(hits, shutter_start_ticks)
+            binner.finish()
+            return data4d
+        except Exception:
+            logger.exception("4D-STEM GPU binning failed; redoing it on the CPU.")
+            data4d.fill(0)
     _accumulate_hits_chunk(
         data4d,
         hits,
