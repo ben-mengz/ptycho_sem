@@ -8,12 +8,12 @@ import numpy as np
 
 from .scan import ScanConfig, ScanModel
 from .detector import BaseDetector, AnalogDetector, TPX3Detector, SimulatedTPX3Detector, DetectorResult
-from .fourd import acquire_4d_stem_from_detector, hits_to_4d, simulate_tpx3_hits
+from .fourd import acquire_4d_stem_from_detector, detector_window, hits_to_4d, simulate_tpx3_hits
 from .stream import BFPreviewStreamProcessor
 from .simulator import SEMSimulator
 from ..drivers.daq import (DAQDriver, run_raster_frame, set_fast_blanker, BeamPositioner,
                            fire_event_shot, count_channels, device_rate_limits, _NIDAQMX_AVAILABLE)
-from ..drivers.zeiss import ZeissSEMAPI
+from ..drivers.zeiss import ZeissSEMAPI, SimulatedSEMAPI
 from .. import hardware_setup
 
 logger = logging.getLogger(__name__)
@@ -26,6 +26,9 @@ class SEMController:
     # When False (default), hardware failures (TPX3 SDK missing, detector
     # prepare failing) raise instead of silently substituting simulated data.
     allow_simulator_fallback = False
+    # Simulator-only mode (set_simulator_only): no hardware at all - simulated
+    # SEM API and Timepix, and no NI-DAQ output (scan, blanker, triggers).
+    simulator_only = False
     # Optional callable(str) the UI attaches to show hardware errors to the user.
     error_reporter = None
 
@@ -475,7 +478,8 @@ class SEMController:
         """Return SEM state for the UI, preferring live SEM API values when available."""
         state = {
             "accelerate_voltage_kev": 30,
-            "probe_current": 60.0,
+            # Fixed (hardware_setup.PROBE_CURRENT_PA): SmartSEM's AP_IPROBE is not accurate here.
+            "probe_current": float(hardware_setup.PROBE_CURRENT_PA),
             "camera_threshold": 7.5,
             "convergence_angle": 10.0,
             "pixel_size_detector_mrad": 0.618812,
@@ -512,13 +516,7 @@ class SEMController:
             if strict:
                 raise
 
-        try:
-            iprobe = self._get_sem_param("AP_IPROBE", None)
-            if iprobe is not None:
-                state["probe_current"] = float(iprobe) * 1e12
-        except Exception:
-            if strict:
-                raise
+        # probe_current stays the fixed hardware_setup.PROBE_CURRENT_PA: AP_IPROBE is not read.
 
         # Refresh threshold from the current accelerating voltage when SEM state is requested.
         state["camera_threshold"] = float(state["accelerate_voltage_kev"]) / 2.0
@@ -581,9 +579,45 @@ class SEMController:
             "step_y": step_y,
         }
 
+    def set_simulator_only(self, enabled: bool) -> str:
+        """Simulator-only mode on / off. On: the SEM API and the Timepix are
+        replaced by simulators and is_simulator is set, so nothing below touches
+        the Zeiss SEM, the NI-DAQ (scan, fast blanker, triggers) or the Timepix.
+        Refused while real hardware is connected or a scan is running, so the
+        instrument is never left armed behind the simulator."""
+        enabled = bool(enabled)
+        if enabled == self.simulator_only:
+            return "Simulator mode is already " + ("on." if enabled else "off.")
+        if self.is_running or self.is_acquiring or self._raster_owner is not None or self.live_diffraction_running:
+            raise RuntimeError("Stop the preview / acquisition / live diffraction first.")
+        if enabled:
+            if self.sem_api is not None:
+                raise RuntimeError("Disconnect the SEM first (Hardware Connections -> Disconnect SEM).")
+            if getattr(getattr(self.detector, "driver", None), "device", None) is not None:
+                raise RuntimeError("Disconnect the Timepix first (Hardware Connections -> Disconnect Timepix).")
+            self._hardware_detector = self.detector
+            self._hardware_is_simulator = self.is_simulator
+            self.detector = self._fallback_stream_detector
+            self.is_simulator = True
+            self.simulator_only = True
+            return ("Simulator mode ON: no hardware is used. The SEM, the NI-DAQ scan / fast blanker and the "
+                    "Timepix are simulated; 'Connect SEM' connects a simulated SEM.")
+        self.sem_api = None                 # only ever the simulated API in this mode
+        self._external_scan_active = False
+        self.detector = self._hardware_detector
+        self.is_simulator = self._hardware_is_simulator
+        self.simulator_only = False
+        return "Simulator mode OFF: real hardware again. Click 'Connect SEM' to connect the Zeiss SEM."
+
     def connect_sem(self):
         """Connect to Zeiss SmartSEM API when available."""
         if self.sem_api and self.sem_api.api:
+            return True
+        if self.simulator_only:
+            # No SmartSEM, no fast blanker, no external-scan arming.
+            self.sem_api = SimulatedSEMAPI()
+            self._external_scan_active = False
+            logger.info("Simulated SEM connected (simulator-only mode).")
             return True
         sem = ZeissSEMAPI()
         if sem.connect():
@@ -620,6 +654,11 @@ class SEMController:
     def disconnect_sem(self):
         """Simple_GUI SEMController.disconnect: disarm external scan, blank, then
         release the fast blanker (PFI14 LOW) and drop the API handle."""
+        if self.simulator_only:
+            self.sem_api = None
+            self._external_scan_active = False
+            logger.info("Simulated SEM disconnected.")
+            return True
         self._close_beam_positioner()
         if self.sem_api:
             self._set_sem_param("DP_EXT_SCAN_CONTROL", "Off", cleanup=True)
@@ -950,6 +989,7 @@ class SEMController:
                     max_hits=kwargs.get("max_hits", 2_000_000),
                     address_mode=kwargs.get("address_mode"),
                     seed=kwargs.get("seed"),
+                    detector_size=kwargs.get("detector_size"),
                 )
             # Refuse an out-of-field scan before the mask reconnect touches the Timepix.
             model = ScanModel(config)
@@ -964,6 +1004,7 @@ class SEMController:
                     threshold=kwargs.get("threshold", kwargs.get("ThresholdVal", kwargs.get("thresholdVal", 10))),
                     defocus=float(defocus),
                     xml_path=kwargs.get("xml_path"),
+                    detector_size=kwargs.get("detector_size"),
                 )
 
         if not _ADVS_AVAILABLE:
@@ -985,6 +1026,7 @@ class SEMController:
                 max_hits=kwargs.get("max_hits", 2_000_000),
                 address_mode=kwargs.get("address_mode"),
                 seed=kwargs.get("seed"),
+                detector_size=kwargs.get("detector_size"),
             )
 
         with self._mask_lifted("4D-STEM"):
@@ -1002,7 +1044,12 @@ class SEMController:
                     thresholdVal=kwargs.get("thresholdVal", kwargs.get("ThresholdVal", kwargs.get("threshold", 10))),
                     xml_path=kwargs.get("xml_path"),
                 )
-                return self.process_4dstem()
+                data = self.process_4dstem()
+                window = detector_window(kwargs.get("detector_size"), *np.shape(data)[-2:]) if data is not None else None
+                if window is not None:      # legacy path: the full cube exists already, cut it
+                    y0, x0, d = window
+                    data = np.ascontiguousarray(data[..., y0:y0 + d, x0:x0 + d])
+                return data
             finally:
                 self.stop_epix_streaming(clear_raw_hits=False)
 
@@ -1023,6 +1070,7 @@ class SEMController:
         max_hits=2_000_000,
         address_mode=None,
         seed=None,
+        detector_size=None,
     ):
         config = ScanConfig(
             ny=int(ny),
@@ -1062,6 +1110,7 @@ class SEMController:
             ky=int(ky),
             kx=int(kx),
             shutter_start_ticks=metadata["shutterStart"],
+            detector_size=detector_size,
         )
 
     def acquire_4dstem(self, *args, **kwargs):
@@ -1520,8 +1569,13 @@ class SEMController:
             else:
                 if not self.allow_simulator_fallback and not self.is_simulator:
                     self._no_simulator_fallback("Scan failed: nidaqmx (NI-DAQ) is not available.")
-                start_detector()  # simulated detector only; no beam is scanned
-                time.sleep(dur)
+                # Simulated detector only; no beam is scanned. It streams its hits over
+                # the frame time, so only wait out what is left of that time.
+                started = time.monotonic()
+                start_detector()
+                remaining = dur - (time.monotonic() - started)
+                if remaining > 0:
+                    time.sleep(remaining)
             completed = True
             self._notify_progress("processing")
         finally:
@@ -1562,6 +1616,8 @@ class SEMController:
         """Simple_GUI 'Connect Timepix' (TimepixController.connect): STEM chip and
         trigger mode, the mask from Apply Mask (if any), bias, threshold. Scans
         reuse this connection; without it the first scan connects."""
+        if self.simulator_only:
+            return "Simulator mode: the Timepix is simulated (no detector is connected)."
         driver = self._tpx_driver()
         if driver.device is not None:
             return "Timepix already connected."
@@ -1576,6 +1632,8 @@ class SEMController:
     def disconnect_detector(self) -> str:
         """Simple_GUI 'Disconnect Timepix': stop live diffraction, then close the
         detector (power off, close, finalize)."""
+        if self.simulator_only:
+            return "Simulator mode: the Timepix is simulated (nothing to disconnect)."
         driver = self._tpx_driver()
         if self.is_running:
             raise RuntimeError("Stop the scan first.")
@@ -1597,6 +1655,8 @@ class SEMController:
     def connection_status(self) -> dict:
         """What the Connections tab shows (no hardware access)."""
         sem = "connected" if getattr(self.sem_api, "api", None) else "disconnected"
+        if sem == "connected" and getattr(self.sem_api, "is_simulated", False):
+            sem = "connected (simulated)"
         driver = getattr(self.detector, "driver", None)
         if not isinstance(self.detector, TPX3Detector) or driver is None:
             tpx = "simulated detector"

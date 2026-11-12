@@ -47,6 +47,12 @@ class SEMParameters:
     default_num_pixel_y: int = 768
 
 
+# --- Probe current ---
+# Fixed value, used for the real SEM and the simulator alike: the current SmartSEM
+# reports (AP_IPROBE) is not accurate on this instrument, so it is never read.
+PROBE_CURRENT_PA = 3.1
+
+
 # --- Scan defaults (sem_timepix_gui.py DEFAULT_*) ---
 DEFAULT_FLYBACK_NX = 2
 DEFAULT_FLYBACK_STRENGTH = 20

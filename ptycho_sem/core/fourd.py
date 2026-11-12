@@ -250,13 +250,57 @@ class _GpuCubeBinner:
                 self.cp.get_default_pinned_memory_pool().free_all_blocks()
 
 
-def _simulated_pattern_probabilities(iy: int, ix: int, config: ScanConfig, ky: int, kx: int, defocus: float) -> np.ndarray:
+# Simulated sample: round particles on a thin film, fixed in SEM pixel coordinates,
+# so BF Preview, the SEM scan and a 4D-STEM sub-scan all look at the same "sample".
+_SIM_FIELD_YX = (768.0, 1024.0)
+
+
+def _simulated_particles() -> np.ndarray:
+    rng = np.random.default_rng(20260319)
+    n_large, n_small = 28, 90       # large ones for the overview, small ones for a zoomed-in scan
+    n = n_large + n_small
+    cy = rng.uniform(-40.0, _SIM_FIELD_YX[0] + 40.0, n)
+    cx = rng.uniform(-40.0, _SIM_FIELD_YX[1] + 40.0, n)
+    radius = np.concatenate([rng.uniform(18.0, 85.0, n_large), rng.uniform(1.5, 7.0, n_small)])
+    depth = rng.uniform(0.35, 0.8, n)
+    edge = np.minimum(3.0, radius / 3.0)
+    return np.stack([cy, cx, radius, depth, edge], axis=1)
+
+
+_SIM_PARTICLES = _simulated_particles()
+
+
+def simulated_sample_transmission(y_px, x_px) -> np.ndarray:
+    """Transmitted fraction (about 0.1 .. 1.1) of the simulated sample at SEM pixel
+    positions y_px / x_px (arrays of the same shape)."""
+    y = np.asarray(y_px, dtype=np.float32)
+    x = np.asarray(x_px, dtype=np.float32)
+    transmission = 1.0 + 0.06 * np.sin(x / 37.0) * np.cos(y / 53.0)      # film thickness ripple
+    for cy, cx, radius, depth, edge in _SIM_PARTICLES:
+        distance = np.sqrt((y - cy) ** 2 + (x - cx) ** 2)
+        transmission = transmission * (1.0 - depth * 0.5 * (1.0 - np.tanh((distance - radius) / edge)))
+    return np.clip(transmission, 0.05, 1.2).astype(np.float32)
+
+
+def _scan_transmission(config: ScanConfig) -> np.ndarray:
+    y = float(config.start_y) + np.arange(int(config.ny), dtype=np.float32)[:, None] * float(config.step_y)
+    x = float(config.start_x) + np.arange(int(config.nx), dtype=np.float32)[None, :] * float(config.step_x)
+    return simulated_sample_transmission(*np.broadcast_arrays(y, x))
+
+
+def _pattern_grid(ky: int, kx: int):
     qy, qx = np.mgrid[0:ky, 0:kx].astype(np.float32)
     qy = (qy - (ky - 1) / 2.0) / max(ky, 1)
     qx = (qx - (kx - 1) / 2.0) / max(kx, 1)
     radial = np.sqrt(qx * qx + qy * qy)
     aperture = radial < 0.22
     base = np.exp(-(radial / 0.18) ** 2) * 800.0 + aperture.astype(np.float32) * 120.0
+    return qy, qx, base
+
+
+def _simulated_pattern_probabilities(iy: int, ix: int, config: ScanConfig, ky: int, kx: int, defocus: float,
+                                     grid=None) -> np.ndarray:
+    qy, qx, base = grid if grid is not None else _pattern_grid(ky, kx)
 
     y_norm = (iy - (config.ny - 1) / 2.0) / max(config.ny, 1)
     x_norm = (ix - (config.nx - 1) / 2.0) / max(config.nx, 1)
@@ -271,6 +315,9 @@ def _simulated_pattern_probabilities(iy: int, ix: int, config: ScanConfig, ky: i
     return probabilities
 
 
+_HIT_DTYPE = np.dtype([("address", "<u4"), ("tot", "<u4"), ("toa", "<u8")])
+
+
 def simulate_tpx3_hits(
     config: ScanConfig,
     ky: int = 64,
@@ -282,7 +329,13 @@ def simulate_tpx3_hits(
     address_mode: str = "pattern",
     max_hits: int = 2_000_000,
 ) -> tuple[np.ndarray, dict]:
-    """Generate Timepix3-style simulator hits for a 4D-STEM scan."""
+    """Generate Timepix3-style simulator hits for a 4D-STEM scan.
+
+    The number of hits per scan position follows the simulated sample
+    (simulated_sample_transmission), so the scan image shows particles on a film.
+    address_mode "uniform": every hit lands in the bright-field disc (fast, for
+    live previews and large scans); "pattern": a position-dependent diffraction
+    pattern per scan position (4D-STEM)."""
     expected_hits = int(config.ny) * int(config.nx) * int(mean_hits_per_pattern)
     if expected_hits > int(max_hits):
         raise ValueError(
@@ -295,31 +348,33 @@ def simulate_tpx3_hits(
     t_pixel_ticks = config.dwell_time / dt
     t_flyback_ticks = config.flyback_duration / dt
     t_line_ticks = t_flyback_ticks + t_pixel_ticks * config.nx
-    chunks = []
+    ny, nx = int(config.ny), int(config.nx)
+    counts = rng.poisson(float(mean_hits_per_pattern) * _scan_transmission(config)).astype(np.int64)
+    total = int(counts.sum())
+    hit_array = np.zeros(total, dtype=_HIT_DTYPE)
+    if total == 0:
+        return hit_array, {"shutterStart": shutter_start_ticks}
 
-    for iy in range(config.ny):
-        for ix in range(config.nx):
-            n_hits = int(rng.poisson(mean_hits_per_pattern))
-            if n_hits <= 0:
-                continue
-            if address_mode == "uniform":
-                addresses = rng.integers(0, ky * kx, size=n_hits)
-            else:
-                probabilities = _simulated_pattern_probabilities(iy, ix, config, ky, kx, defocus)
-                addresses = rng.choice(ky * kx, size=n_hits, p=probabilities)
-            pixel_start = shutter_start_ticks + iy * t_line_ticks + t_flyback_ticks + ix * t_pixel_ticks
-            toa = pixel_start + rng.random(n_hits) * t_pixel_ticks
+    position = np.repeat(np.arange(ny * nx, dtype=np.int64), counts.ravel())    # scan order = time order
+    iy, ix = np.divmod(position, nx)
+    pixel_start = shutter_start_ticks + iy * t_line_ticks + t_flyback_ticks + ix * t_pixel_ticks
+    hit_array["toa"] = (pixel_start + rng.random(total) * t_pixel_ticks).astype(np.uint64)
+    hit_array["tot"] = rng.integers(20, 120, size=total, dtype=np.uint32)
 
-            hits = np.zeros(n_hits, dtype=[("address", "<u4"), ("tot", "<u4"), ("toa", "<u8")])
-            hits["address"] = addresses.astype(np.uint32)
-            hits["tot"] = rng.integers(20, 120, size=n_hits, dtype=np.uint32)
-            hits["toa"] = toa.astype(np.uint64)
-            chunks.append(hits)
-
-    if chunks:
-        hit_array = np.concatenate(chunks)
+    if address_mode == "uniform":
+        # Uniformly filled bright-field disc (same radius as the aperture of "pattern").
+        r = 0.22 * min(ky, kx) * np.sqrt(rng.random(total))
+        angle = rng.random(total) * (2.0 * np.pi)
+        dy = np.clip(np.rint((ky - 1) / 2.0 + r * np.sin(angle)), 0, ky - 1).astype(np.int64)
+        dx = np.clip(np.rint((kx - 1) / 2.0 + r * np.cos(angle)), 0, kx - 1).astype(np.int64)
+        hit_array["address"] = (dy * kx + dx).astype(np.uint32)
     else:
-        hit_array = np.zeros(0, dtype=[("address", "<u4"), ("tot", "<u4"), ("toa", "<u8")])
+        grid = _pattern_grid(ky, kx)
+        offsets = np.concatenate(([0], np.cumsum(counts.ravel())))
+        for index in np.flatnonzero(counts.ravel()):
+            probabilities = _simulated_pattern_probabilities(int(index // nx), int(index % nx), config, ky, kx, defocus, grid)
+            n_hits = int(offsets[index + 1] - offsets[index])
+            hit_array["address"][offsets[index]:offsets[index + 1]] = rng.choice(ky * kx, size=n_hits, p=probabilities)
     return hit_array, {"shutterStart": shutter_start_ticks}
 
 
@@ -336,6 +391,33 @@ def simulate_4d_stem(config: ScanConfig, ky: int = 64, kx: int = 64, defocus: fl
     return hits_to_4d(hits, config, ky=ky, kx=kx, shutter_start_ticks=metadata["shutterStart"])
 
 
+def detector_window(size, ky: int = 256, kx: int = 256):
+    """(y0, x0, d): the central d x d detector pixels a 4D-STEM cube keeps when the
+    detector size is set, or None for the full detector (size empty, 0, or not
+    smaller than the detector)."""
+    if size in (None, "", "None"):
+        return None
+    d = int(round(float(size)))
+    if d < 0:
+        raise ValueError(f"Detector size must be positive, got {size}.")
+    if d == 0 or d >= min(int(ky), int(kx)):
+        return None
+    return (int(ky) - d) // 2, (int(kx) - d) // 2, d
+
+
+def _hits_in_window(hits, window, kx: int):
+    """The hits inside the detector window, with their address renumbered for a
+    d x d detector (row-major, as the binners expect)."""
+    y0, x0, d = window
+    address = np.asarray(hits["address"]).astype(np.int64)
+    dy = address // int(kx) - y0
+    dx = address % int(kx) - x0
+    keep = (dy >= 0) & (dy < d) & (dx >= 0) & (dx < d)
+    inside = np.asarray(hits)[keep].copy()
+    inside["address"] = (dy[keep] * d + dx[keep]).astype(inside["address"].dtype)
+    return inside
+
+
 def acquire_4d_stem_from_detector(
     controller,
     config: ScanConfig,
@@ -344,12 +426,15 @@ def acquire_4d_stem_from_detector(
     threshold: float = 3.5,
     defocus: float = 0.0,
     xml_path: str | None = None,
+    detector_size: int | None = None,
 ) -> np.ndarray:
-    """Acquire TPX3-style hits through a detector and reconstruct them into a 4D-STEM cube."""
+    """Acquire TPX3-style hits through a detector and reconstruct them into a 4D-STEM cube.
+    detector_size: keep only the central detector_size x detector_size pixels (the cube is
+    then (ny, nx, d, d)); None = the full detector."""
     if not getattr(controller.detector, "produces_tpx3_hits", False):
         raise ValueError("4D-STEM acquisition requires a detector that produces TPX3-style hits.")
 
-    processor = FourDStreamProcessor(config=config, ky=ky, kx=kx)
+    processor = FourDStreamProcessor(config=config, ky=ky, kx=kx, window=detector_window(detector_size, ky, kx))
     worker = threading.Thread(target=processor.run_worker, daemon=True)
     worker.start()
     try:
@@ -374,10 +459,16 @@ def acquire_4d_stem_from_detector(
 class FourDStreamProcessor:
     """Queue-based chunk processor for 4D-STEM accumulation."""
 
-    def __init__(self, config: ScanConfig, ky: int, kx: int):
+    def __init__(self, config: ScanConfig, ky: int, kx: int, window=None):
+        """window: (y0, x0, d) from detector_window(); only those detector pixels are
+        binned and the cube is (ny, nx, d, d). None = the full ky x kx detector."""
         self.config = config
         self.ky = int(ky)
         self.kx = int(kx)
+        self._window = window
+        self._source_kx = int(kx)
+        if window is not None:
+            self.ky = self.kx = int(window[2])
         self._hits_dtype = np.dtype([("address", "<u4"), ("tot", "<u4"), ("toa", "<u8")])
         self.data4d = np.zeros((config.ny, config.nx, self.ky, self.kx), dtype=np.float32)
         self.hit_queue: queue.Queue = queue.Queue()
@@ -458,6 +549,10 @@ class FourDStreamProcessor:
                 self.hit_queue.task_done()
 
     def _accumulate(self, hits):
+        if self._window is not None:
+            hits = _hits_in_window(hits, self._window, self._source_kx)
+            if len(hits) == 0:
+                return
         binner = self._gpu_binner
         if binner is not None:
             try:
@@ -589,8 +684,14 @@ def hits_to_4d(
     ky: int = 256,
     kx: int = 256,
     shutter_start_ticks: float = 0,
+    detector_size: int | None = None,
 ) -> np.ndarray:
-    """Bin Timepix3 hits into (scan_y, scan_x, detector_y, detector_x)."""
+    """Bin Timepix3 hits into (scan_y, scan_x, detector_y, detector_x).
+    detector_size: keep only the central detector_size x detector_size pixels."""
+    window = detector_window(detector_size, ky, kx)
+    if window is not None:
+        hits = _hits_in_window(hits, window, kx)
+        ky = kx = int(window[2])
     data4d = np.zeros((config.ny, config.nx, ky, kx), dtype=np.float32)
     if len(hits) == 0:
         return data4d

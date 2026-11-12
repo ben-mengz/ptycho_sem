@@ -11,6 +11,49 @@ try:
 except ImportError:
     _WIN32COM_AVAILABLE = False
 
+class SimulatedSEMAPI:
+    """In-memory stand-in for ZeissSEMAPI (simulator-only mode): same get / set /
+    execute interface, no COM and no SmartSEM. Values use the units the real
+    API returns (AP_ACTUALKV in V, AP_WD and AP_PIXEL_SIZE in m, AP_IPROBE in A)."""
+
+    is_simulated = True
+
+    def __init__(self):
+        self.api = "simulated"      # truthy: "connected" for the controller and the UI
+        self.values = {
+            "AP_ACTUALKV": 30000.0,
+            "AP_WD": 0.008,
+            "AP_IPROBE": 3.1e-12,       # not read: the controller uses hardware_setup.PROBE_CURRENT_PA
+            # 10 nm per SEM pixel (field 10.24 x 7.68 um): the pixel size the SEM scan
+            # device assumes without a SEM (SIMULATOR_SEM_PIXEL_NM), so Nion's default
+            # 5 um scan field fits.
+            "AP_PIXEL_SIZE": 1e-8,
+            "AP_WIDTH": 1024,
+            "AP_HEIGHT": 768,
+            "AP_MAG": 10000.0,
+            "DP_BEAM_BLANKED": "Yes",
+            "DP_EXT_SCAN_CONTROL": "Off",
+            "DP_EXT_SCAN_SELECT": "Ext 1",
+        }
+        self.commands = []
+
+    def connect(self) -> bool:
+        return True
+
+    def get(self, param: str, default=None):
+        return self.values.get(param, default)
+
+    def set(self, param: str, value) -> bool:
+        if param == "AP_WD":        # SmartSEM takes the WD in mm and returns it in m
+            value = float(value) / 1000.0
+        self.values[param] = value
+        return True
+
+    def execute(self, command: str) -> bool:
+        self.commands.append(command)
+        return True
+
+
 class ZeissSEMAPI:
     """
     Wrapper for Zeiss SmartSEM Remote API via COM.

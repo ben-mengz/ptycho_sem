@@ -19,7 +19,7 @@ class SEMSimulator:
         """Mock hardware state."""
         return {
             "accelerate_voltage_kev": 15.0,
-            "probe_current": 50.0,
+            "probe_current": 3.1,       # hardware_setup.PROBE_CURRENT_PA
             "wd": 0.008
         }
 
