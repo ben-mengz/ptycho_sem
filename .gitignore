@@ -11,3 +11,4 @@ wheels/
 .venv/
 .vscode/
 .github/
+*.egg-info/
