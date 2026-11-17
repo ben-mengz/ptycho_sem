@@ -23,6 +23,7 @@ class SEMController:
     def __init__(self, daq_driver: DAQDriver = None, detector: BaseDetector = None):
         self.daq = daq_driver or DAQDriver("Dev2")
         self.is_simulator = detector is None
+        self.simulator_pixel_size_m = 1e-9
         self.detector = detector or SimulatedTPX3Detector()
         self.is_running = False
         self.is_acquiring = False
@@ -394,21 +395,25 @@ class SEMController:
         mag = None
         wd = self.get_sem_state().get("wd")
 
-        if not self.sem_api:
+        if self.is_simulator:
+            base_pixel_size = float(self.simulator_pixel_size_m)
+            if not np.isfinite(base_pixel_size) or base_pixel_size <= 0:
+                raise ValueError("Simulator pixel size must be finite and positive (meters).")
+            source = "simulator"
+        elif not self.sem_api:
             return None
-
-        hw_px = self.sem_api.get("AP_PIXEL_SIZE", None)
-        try:
-            base_pixel_size = float(hw_px)
-        except Exception:
-            return None
-
-        width = int(_as_float(self.sem_api.get("AP_WIDTH", width), width))
-        height = int(_as_float(self.sem_api.get("AP_HEIGHT", height), height))
-        mag_val = self.sem_api.get("AP_MAG", None)
-        mag = _as_float(mag_val, mag_val) if mag_val is not None else None
-        wd = _as_float(self.sem_api.get("AP_WD", wd), wd if wd is not None else 0.0)
-        source = "hardware"
+        else:
+            hw_px = self.sem_api.get("AP_PIXEL_SIZE", None)
+            try:
+                base_pixel_size = float(hw_px)
+            except Exception:
+                return None
+            width = int(_as_float(self.sem_api.get("AP_WIDTH", width), width))
+            height = int(_as_float(self.sem_api.get("AP_HEIGHT", height), height))
+            mag_val = self.sem_api.get("AP_MAG", None)
+            mag = _as_float(mag_val, mag_val) if mag_val is not None else None
+            wd = _as_float(self.sem_api.get("AP_WD", wd), wd if wd is not None else 0.0)
+            source = "hardware"
         pixel_size_x = base_pixel_size * step_x
         pixel_size_y = base_pixel_size * step_y
         # Persist the effective scan calibration that the UI and preview use after BF step scaling.
